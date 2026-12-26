@@ -13,6 +13,13 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: esp32
+            bootloader_offset: "0x1000"
+          - target: esp32s3
+            bootloader_offset: "0x0"
     steps:
       - uses: actions/checkout@v4
 
@@ -20,26 +27,28 @@ jobs:
         uses: espressif/esp-idf-ci-action@v1
         with:
           esp_idf_version: v5.4.1
-          target: esp32
+          target: ${{ matrix.target }}
           path: .
           command: |
             idf.py build
-            python -m esptool --chip esp32 merge_bin -o build/garmin_esp-merged.bin \
+            python -m esptool --chip ${{ matrix.target }} merge_bin -o build/garmin_esp-${{ matrix.target }}-merged.bin \
               --flash_mode dio --flash_size 4MB --flash_freq 40m \
-              0x1000 build/bootloader/bootloader.bin \
+              ${{ matrix.bootloader_offset }} build/bootloader/bootloader.bin \
               0x8000 build/partition_table/partition-table.bin \
               0x10000 build/garmin_esp.bin
 
       - name: Collect artifacts
         run: |
           mkdir dist
-          cp build/garmin_esp-merged.bin build/garmin_esp.bin build/bootloader/bootloader.bin \
-             build/partition_table/partition-table.bin dist/
-          cd dist && sha256sum * > SHA256SUMS
+          cp build/garmin_esp-${{ matrix.target }}-merged.bin dist/
+          cp build/garmin_esp.bin dist/garmin_esp-${{ matrix.target }}-app.bin
+          cp build/bootloader/bootloader.bin dist/garmin_esp-${{ matrix.target }}-bootloader.bin
+          cp build/partition_table/partition-table.bin dist/garmin_esp-${{ matrix.target }}-partition-table.bin
+          cd dist && sha256sum * > SHA256SUMS-${{ matrix.target }}
 
       - uses: actions/upload-artifact@v4
         with:
-          name: firmware
+          name: firmware-${{ matrix.target }}
           path: dist/*
 
   release:
@@ -51,7 +60,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: firmware
+          pattern: firmware-*
+          merge-multiple: true
           path: dist
 
       - name: Publish GitHub release
@@ -60,6 +70,7 @@ jobs:
           files: dist/*
           generate_release_notes: true
           body: |
-            Flash `garmin_esp-merged.bin` to an ESP32 (4 MB flash) at offset 0x0:
+            Flash the merged image for your chip to a 4 MB ESP32-class board at offset 0x0:
 
-                esptool.py --chip esp32 write_flash 0x0 garmin_esp-merged.bin
+                esptool.py --chip esp32 write_flash 0x0 garmin_esp-esp32-merged.bin
+                esptool.py --chip esp32s3 write_flash 0x0 garmin_esp-esp32s3-merged.bin
