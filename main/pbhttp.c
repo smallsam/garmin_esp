@@ -367,6 +367,8 @@ void pbhttp_load(void)
 {
     if (!busy) busy = xSemaphoreCreateMutex();
 }
+bool pbhttp_net_lock(uint32_t timeout_ms) { return xSemaphoreTake(busy, pdMS_TO_TICKS(timeout_ms)) == pdTRUE; }
+void pbhttp_net_unlock(void) { xSemaphoreGive(busy); }
 
 /* Self test: build the protobuf a watch would send for a JSON GET and run it through the real pipeline.
  * Requests with id >= 0xFF00 are not sent to the watch; the encoded response is printed instead (see main.c). */

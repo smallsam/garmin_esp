@@ -13,6 +13,7 @@ Developed and tested against a **Garmin Forerunner 935** only. Other watches tha
 - **Optional archiving.** It can mark files as archived on the watch after a verified download. This is off by default.
 - **Web UI.** Lets you list and download files, trigger a sync, choose which watch to bond with, enter the PIN, configure Wi-Fi and change settings.
 - **Wi-Fi provisioning.** With no saved network the device opens a captive-portal hotspot (`GarminESP-XXXX`) so you can pick your network from a phone.
+- **Firmware updates over Wi-Fi.** It checks this repository's GitHub releases daily and installs compatible versions by itself. See [Firmware updates](#firmware-updates).
 - **Web-request proxy.** Connect IQ web requests (GFDI protobuf `HttpService`) are executed by the ESP32 over HTTP/HTTPS, and the responses are converted back to Garmin's JSON encoding.
 
 ## What works
@@ -28,7 +29,8 @@ Verified on a real Forerunner 935:
 Not yet done or not yet proven:
 
 - A real Connect IQ app (for example HassControl) making a request through the proxy. OAuth-style login requests are **not** supported, so use a long-lived access token in the app's settings.
-- Uploading FIT files to a remote service (S3/HTTP), OTA updates, and web UI authentication.
+- An over-the-air update on real hardware. The updater has been run in QEMU against a mock release server, including rollback, but not over Wi-Fi alongside Bluetooth.
+- Uploading FIT files to a remote service (S3/HTTP) and web UI authentication.
 
 ## Hardware
 
@@ -53,9 +55,46 @@ GitHub Actions builds every push and pull request (`.github/workflows/build.yml`
 esptool.py --chip esp32 write_flash 0x0 garmin_esp-merged.bin
 ```
 
-### Layout
+This erases saved Wi-Fi settings and the watch bond.
 
-The flash layout is in `partitions.csv`: a 1.5 MB app partition and about 2.4 MB of SPIFFS for activity files. The console runs on UART0 at 460800 baud and BLE uses NimBLE in central-only mode (see `sdkconfig.defaults`).
+### Upgrading from a version without OTA (0.3.0 or earlier)
+
+These versions use a different flash layout, so the first upgrade has to be done once over USB. **Download your activity files first**: the storage area moves and is reformatted. Flashing the images individually keeps the Wi-Fi settings and watch bond:
+
+```sh
+esptool.py --chip esp32 write_flash 0x1000 bootloader.bin 0x8000 partition-table.bin \
+  0x10000 garmin_esp.bin 0x310000 ota_data_initial.bin
+```
+
+## Firmware updates
+
+The device looks for a new [release](https://github.com/smallsam/garmin_esp/releases) two minutes after it starts and then once a day. The semantic version decides what happens:
+
+| New release | Example | Action |
+| --- | --- | --- |
+| Compatible | 1.2.3 to 1.2.4 or 1.3.0; 0.4.0 to 0.4.1 | Installed automatically |
+| Breaking: new major version, or new minor version while the major version is 0 | 1.9.0 to 2.0.0; 0.4.1 to 0.5.0 | Waits for you to press **Install** |
+| Prerelease | 1.3.0-rc.1 | Never offered |
+
+Turn automatic installation off with **Settings > Firmware > Update automatically**. **Check now** works either way. Development builds (not built from a tag) never update by themselves.
+
+An update waits for a running sync to finish before it restarts. If the new version does not get back on Wi-Fi within 10 minutes, or crashes or loses power before it has been online for 30 seconds, the device returns to the previous version and does not retry that release by itself.
+
+Downloads are authenticated only by HTTPS to GitHub. Images are not signed separately, so anyone who can publish a release in this repository can update the devices.
+
+### Publishing a release
+
+Push a semantic version tag, or create one when drafting a release on GitHub. The workflow builds the firmware with that version and attaches it to the release:
+
+```sh
+git tag v0.4.0 && git push origin v0.4.0
+```
+
+Tags with a suffix, such as `v0.5.0-rc.1`, are published as prereleases.
+
+## Flash layout
+
+The flash layout is in `partitions.csv`: two 1.5 MB app slots for OTA updates and about 0.93 MB of SPIFFS for activity files. The console runs on UART0 at 460800 baud and BLE uses NimBLE in central-only mode (see `sdkconfig.defaults`).
 
 ## Getting started
 
@@ -78,7 +117,8 @@ Commands can be typed at the console (460800 baud) or sent through the web UI:
 | `target ADDR`, `near` | Set the watch address, list nearby BLE devices |
 | `sync`, `status` | Start a sync, show link status |
 | `ls`, `get NAME OFF LEN`, `dump NAME`, `rm NAME\|all` | Inspect and manage stored files |
-| `archive 0\|1`, `alltypes 0\|1`, `autodump 0\|1` | Settings (persisted in NVS) |
+| `ota check`, `ota install` | Look for a firmware release, install it |
+| `archive 0\|1`, `alltypes 0\|1`, `autodump 0\|1`, `autoupdate 0\|1` | Settings (persisted in NVS) |
 | `wifi ap\|forget\|connect SSID PASS\|scan\|info` | Wi-Fi management (`wifi ap 1` forces the hotspot on) |
 | `pbtest URL [post]` | Run a proxy request without a watch |
 | `time UNIX TZ_SECONDS` | Set the clock |
@@ -91,6 +131,7 @@ Commands can be typed at the console (460800 baud) or sent through the web UI:
 | `main/gfdi.[ch]` | CRC16, Garmin COBS framing, stream decoder, message builder |
 | `main/pbhttp.[ch]`, `main/garmin_json.[ch]` | Protobuf `HttpService` handling and Garmin JSON codec |
 | `main/wifi_mgr.[ch]` | Station/hotspot management, captive portal DNS, credential storage |
+| `main/ota.[ch]`, `main/version.[ch]` | Firmware updates from GitHub releases, semantic-version policy |
 | `main/webui.[ch]`, `main/web/index.html` | HTTP API and the single-page UI |
 | `tools/` | Host-side helpers (below) |
 
@@ -101,6 +142,7 @@ Commands can be typed at the console (460800 baud) or sent through the web UI:
 - `tools/extract.py LOG OUTDIR` reassembles files dumped to a serial log and validates them.
 - `tools/lg.sh LOG [n]` shows a readable tail of the log.
 - `tools/decode_pbresp.py HEX` decodes a `pbtest` response. It expects the `test_gjson` binary built at `/tmp/test_gjson`.
+- `tools/test_version.c` is a host-side test for the update policy. The compile command is at the top of the file.
 - `tools/test_gfdi.c` and `tools/test_gjson.c` are host-side tests for the framing and JSON codecs. Compile them with a C compiler against `main/gfdi.c` and `main/garmin_json.c`. The JSON test needs cJSON.
 
 ## Credits and licence
