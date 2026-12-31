@@ -1,4 +1,4 @@
-/* ESP32 <-> Garmin Forerunner 935 bridge: BLE central, Multi-Link GFDI, activity file sync.
+/* ESP32 <-> Garmin Forerunner (935, 55) bridge: BLE central, Multi-Link GFDI, activity file sync.
  * Protocol knowledge derived from Gadgetbridge (AGPL-3.0). */
 #include <stdio.h>
 #include <string.h>
@@ -527,6 +527,9 @@ static void on_frame(const uint8_t *frame, size_t len, void *ctx)
     case GFDI_DEVICE_INFORMATION: {
         uint16_t proto = n >= 2 ? rd16(p) : 0;
         printf("DEVINFO proto=%u product=%u sw=%u maxpkt=%u\n", proto, n >= 4 ? rd16(p + 2) : 0, n >= 10 ? rd16(p + 8) : 0, n >= 12 ? rd16(p + 10) : 0);
+        /* then three length-prefixed strings: Bluetooth name, device name, model */
+        static const char *const what[] = {"btname", "name", "model"};
+        for (size_t i = 0, o = 12; i < 3 && o < n && o + 1 + p[o] <= n; o += 1 + p[o], i++) printf("DEVINFO %s='%.*s'\n", what[i], p[o], (const char *)p + o + 1);
         send_ack(type, ST_ACK);
         send_device_info_reply(proto);
         break;
@@ -663,10 +666,11 @@ static void post(ev_kind_t k, const void *d, size_t n)
 }
 
 /* ---------------------------------------------------------------- BLE link */
-#define MAX_SVC 12
+#define MAX_SVC 24
+#define ML_PAIRS 5                    /* Multi-Link characteristics: notify 0x2810..0x2814, write = notify + 0x10 */
 static struct { uint16_t s, e; } svcs[MAX_SVC];
 static int nsvc, cur_svc;
-static bool have_rx, have_tx;
+static uint16_t ml_rx[ML_PAIRS], ml_tx[ML_PAIRS];   /* value handles by pair; 0 = not present */
 static int gap_event(struct ble_gap_event *ev, void *arg);
 
 static int cccd_cb(uint16_t ch, const struct ble_gatt_error *e, struct ble_gatt_attr *a, void *arg)
@@ -681,16 +685,23 @@ static int chr_cb(uint16_t ch, const struct ble_gatt_error *e, const struct ble_
 {
     if (e->status == 0) {
         char s[BLE_UUID_STR_LEN]; ble_uuid_to_str(&c->uuid.u, s);
-        if (!strcmp(s, "6a4e2810-667b-11e3-949a-0800200c9a66")) { h_rx = c->val_handle; have_rx = true; }
-        if (!strcmp(s, "6a4e2820-667b-11e3-949a-0800200c9a66")) { h_tx = c->val_handle; have_tx = true; }
+        unsigned id;
+        if (sscanf(s, "6a4e%4x-", &id) == 1 && !strcmp(s + 8, "-667b-11e3-949a-0800200c9a66")) {
+            if (id >= 0x2810 && id < 0x2810 + ML_PAIRS) ml_rx[id - 0x2810] = c->val_handle;
+            if (id >= 0x2820 && id < 0x2820 + ML_PAIRS) ml_tx[id - 0x2820] = c->val_handle;
+        }
     } else if (e->status == BLE_HS_EDONE) { cur_svc++; disc_next_chrs(ch); }
     return 0;
 }
 static void disc_next_chrs(uint16_t ch)
 {
     if (cur_svc >= nsvc) {
-        printf("GATT_DONE rx=%u tx=%u\n", h_rx, h_tx);
-        if (have_rx && have_tx) { uint8_t on[2] = {1, 0}; ble_gattc_write_flat(ch, h_rx + 1, on, 2, cccd_cb, NULL); }
+        int i = 0;
+        while (i < ML_PAIRS && !(ml_rx[i] && ml_tx[i])) i++;   /* first complete pair, as Gadgetbridge does */
+        if (i == ML_PAIRS) { printf("GATT_DONE no Multi-Link characteristics in %d services: watch not supported\n", nsvc); return; }
+        h_rx = ml_rx[i]; h_tx = ml_tx[i];
+        printf("GATT_DONE pair=%04x/%04x rx=%u tx=%u\n", 0x2810 + i, 0x2820 + i, h_rx, h_tx);
+        uint8_t on[2] = {1, 0}; ble_gattc_write_flat(ch, h_rx + 1, on, 2, cccd_cb, NULL);
         return;
     }
     ble_gattc_disc_all_chrs(ch, svcs[cur_svc].s, svcs[cur_svc].e, chr_cb, NULL);
@@ -749,7 +760,8 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
     case BLE_GAP_EVENT_CONNECT:
         printf("CONNECT status=%d\n", ev->connect.status);
         if (ev->connect.status == 0) {
-            conn_h = ev->connect.conn_handle; mtu = 23; have_rx = have_tx = false;
+            conn_h = ev->connect.conn_handle; mtu = 23; h_rx = h_tx = 0;
+            memset(ml_rx, 0, sizeof ml_rx); memset(ml_tx, 0, sizeof ml_tx);
             printf("security_initiate rc=%d\n", ble_gap_security_initiate(conn_h));
         } else start_scan();
         break;

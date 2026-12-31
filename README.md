@@ -2,7 +2,7 @@
 
 An ESP32 firmware that stands in for your phone as a Garmin watch's companion device. It pairs with the watch over Bluetooth LE, speaks Garmin's Multi-Link/GFDI protocol, and automatically downloads your activity files (`.fit`) to on-board flash. You can then fetch them from a built-in web UI. It can also proxy the watch's Connect IQ web requests over Wi-Fi.
 
-Developed and tested against a **Garmin Forerunner 935** only. Other watches that speak the same protocol may work, but nothing else has been tried.
+Developed and tested against a **Garmin Forerunner 935**. The **Forerunner 55** is also supported, but not yet verified on real hardware (see [Supported watches](#supported-watches)).
 
 > **Status: experimental hobby project.** It works end to end for the author's setup (see [What works](#what-works)), but it is unofficial, has no authentication on its web UI, and is not affiliated with or endorsed by Garmin.
 
@@ -15,6 +15,15 @@ Developed and tested against a **Garmin Forerunner 935** only. Other watches tha
 - **Wi-Fi provisioning.** With no saved network the device opens a captive-portal hotspot (`GarminESP-XXXX`) so you can pick your network from a phone.
 - **Firmware updates over Wi-Fi.** It checks this repository's GitHub releases daily and installs compatible versions by itself. See [Firmware updates](#firmware-updates).
 - **Web-request proxy.** Connect IQ web requests (GFDI protobuf `HttpService`) are executed by the ESP32 over HTTP/HTTPS, and the responses are converted back to Garmin's JSON encoding.
+
+## Supported watches
+
+| Watch | Status |
+| --- | --- |
+| Forerunner 935 | Tested on a real watch |
+| Forerunner 55 | Untested. Support is based on Gadgetbridge, which drives it with the same pairing, Multi-Link/GFDI and file sync protocol and no model-specific handling |
+
+Other watches that speak the same protocol may work, but nothing else has been tried. If one connects but does not sync, look for the `GATT_DONE` and `DEVINFO` lines on the serial console: they show which Multi-Link characteristics were found and what model the watch reports.
 
 ## What works
 
