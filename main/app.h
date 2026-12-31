@@ -11,7 +11,7 @@ typedef struct {
     char cur_file[40];
     uint32_t cur_off, cur_size;
     uint32_t last_sync_unix;
-    bool cfg_archive, cfg_all_types, cfg_auto_dump;
+    bool cfg_archive, cfg_all_types, cfg_auto_dump, cfg_auto_update;
     char target[18];
     bool time_set;
     uint32_t unix_now, tz_offset;
@@ -24,7 +24,7 @@ void app_command(const char *cmd);              /* same text commands as the ser
 void app_enter_pin(uint32_t pin);
 void app_disconnect(void);
 void app_unbond(void);
-void app_set_config(const char *key, bool value);   /* archive | alltypes | autodump */
+void app_set_config(const char *key, bool value);   /* archive | alltypes | autodump | autoupdate */
 bool app_set_target(const char *addr);               /* "aa:bb:cc:dd:ee:ff" or "" to clear */
 int  app_nearby(app_near_t *out, int max);
 void app_set_time(uint32_t unix_utc, int32_t tz_offset_s, bool set_tz);

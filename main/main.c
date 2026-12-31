@@ -27,6 +27,7 @@
 #include "wifi_mgr.h"
 #include "webui.h"
 #include "pbhttp.h"
+#include "ota.h"
 
 #define TAG "gc"
 void ble_store_config_init(void);
@@ -51,6 +52,7 @@ static const uint8_t CAPS[15] = {0xff,0xff,0x3f,0xef,0xff,0xff,0xff,0xff,0xff,0x
 #define FSZ_MAX 2048
 static bool cfg_archive = false;     /* mark files archived on the watch after a verified download */
 static bool cfg_auto_dump = true;    /* dump new files over serial as base64 */
+static bool cfg_auto_update = true;  /* install compatible firmware releases unattended */
 static bool cfg_all_types = false;   /* also pull monitor/sleep/etc. */
 #define AUTO_SYNC_PERIOD_MS (10 * 60 * 1000)
 static int64_t auto_sync_at;         /* ms timestamp; 0 = none scheduled */
@@ -63,6 +65,7 @@ static void cfg_load(void)
     if (nvs_get_u8(h, "archive", &v) == ESP_OK) cfg_archive = v;
     if (nvs_get_u8(h, "alltypes", &v) == ESP_OK) cfg_all_types = v;
     if (nvs_get_u8(h, "autodump", &v) == ESP_OK) cfg_auto_dump = v;
+    if (nvs_get_u8(h, "autoupdate", &v) == ESP_OK) cfg_auto_update = v;
     size_t l = sizeof target_str;
     if (nvs_get_str(h, "target", target_str, &l) != ESP_OK) target_str[0] = 0;
     uint32_t tz; if (nvs_get_u32(h, "tz", &tz) == ESP_OK) tz_offset = tz;
@@ -623,6 +626,7 @@ static void handle_cmd(char *line)
     else if (!strncmp(line, "archive ", 8)) { cfg_archive = atoi(line + 8); cfg_save("archive", cfg_archive); printf("archive=%d\n", cfg_archive); }
     else if (!strncmp(line, "alltypes ", 9)) { cfg_all_types = atoi(line + 9); cfg_save("alltypes", cfg_all_types); printf("alltypes=%d\n", cfg_all_types); }
     else if (!strncmp(line, "autodump ", 9)) { cfg_auto_dump = atoi(line + 9); cfg_save("autodump", cfg_auto_dump); printf("autodump=%d\n", cfg_auto_dump); }
+    else if (!strncmp(line, "autoupdate ", 11)) { cfg_auto_update = atoi(line + 11); cfg_save("autoupdate", cfg_auto_update); printf("autoupdate=%d\n", cfg_auto_update); }
     else if (!strcmp(line, "status")) printf("STATUS conn=%d mtu=%u gfdi=%d init=%d sync=%d heap=%lu\n", conn_h != BLE_HS_CONN_HANDLE_NONE, mtu, gfdi_handle, init_done, sync_running, (unsigned long)esp_get_free_heap_size());
 }
 
@@ -817,6 +821,7 @@ static void cmd_task(void *p)
         else if (!strcmp(line, "near")) { app_near_t n[8]; int c = app_nearby(n, 8); for (int i = 0; i < c; i++) printf("NEAR %s '%s' rssi=%d age=%us\n", n[i].addr, n[i].name, n[i].rssi, (unsigned)n[i].age_s); printf("NEAR_DONE %d disc_events=%lu\n", c, (unsigned long)disc_count); }
         else if (!strncmp(line, "target ", 7)) printf("target %s\n", app_set_target(line + 7) ? "ok" : "invalid");
         else if (!strncmp(line, "wifi ", 5)) wifi_mgr_serial(line + 5);
+        else if (!strcmp(line, "ota check") || !strcmp(line, "ota install")) printf("ota %s\n", ota_request(line[4] == 'i') ? "started" : "already running");
         else if (!strncmp(line, "time ", 5)) {
             unsigned long u = 0; long tz = 0; sscanf(line + 5, "%lu %ld", &u, &tz);
             app_set_time(u, tz, true);
@@ -833,7 +838,7 @@ void app_get_status(app_status_t *s)
     s->stat_ok = stat_ok; s->stat_fail = stat_fail; s->stat_skip = stat_skip;
     if (cur.active) { strlcpy(s->cur_file, cur.name, sizeof s->cur_file); s->cur_off = cur.off; s->cur_size = cur.size; }
     s->last_sync_unix = last_sync_unix;
-    s->cfg_archive = cfg_archive; s->cfg_all_types = cfg_all_types; s->cfg_auto_dump = cfg_auto_dump;
+    s->cfg_archive = cfg_archive; s->cfg_all_types = cfg_all_types; s->cfg_auto_dump = cfg_auto_dump; s->cfg_auto_update = cfg_auto_update;
     strlcpy(s->target, target_str, sizeof s->target);
     s->time_set = time_set; s->unix_now = time_set ? unix_now() : 0; s->tz_offset = tz_offset;
 }
@@ -851,6 +856,7 @@ void app_set_config(const char *key, bool v)
     if (!strcmp(key, "archive")) cfg_archive = v;
     else if (!strcmp(key, "alltypes")) cfg_all_types = v;
     else if (!strcmp(key, "autodump")) cfg_auto_dump = v;
+    else if (!strcmp(key, "autoupdate")) cfg_auto_update = v;
     else return;
     cfg_save(key, v);
 }
@@ -908,6 +914,7 @@ void app_main(void)
     if (target_str[0]) have_target = parse_addr(target_str, &target);
     nimble_port_freertos_init(host_task);
     wifi_mgr_start();
+    ota_start();
     webui_start();
     xTaskCreate(gfdi_task, "gfdi", 8192, NULL, 5, NULL);
     xTaskCreate(cmd_task, "cmd", 4096, NULL, 5, NULL);

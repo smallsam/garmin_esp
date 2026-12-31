@@ -6,3 +6,4 @@ dependencies.lock
 *.log
 __pycache__/
 ref/
+version.txt

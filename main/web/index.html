@@ -177,6 +177,15 @@ a{color:var(--acc)}
     <div class="msg" id="sMsg"></div>
   </div>
   <div class="card">
+    <h2>Firmware</h2>
+    <div class="row"><span class="k">Installed</span><span id="uRun"></span></div>
+    <div class="row"><span class="k">Latest release</span><span id="uLatest"></span></div>
+    <label class="toggle"><span>Update automatically<small>Checks GitHub daily and installs compatible releases. Breaking versions always wait for you.</small></span><input type="checkbox" data-cfg="autoupdate"></label>
+    <div class="bar" id="uProg" style="display:none"><i id="uBar"></i></div>
+    <div class="actions"><button class="btn sec" id="uCheck">Check now</button><button class="btn" id="uInstall" style="display:none"></button></div>
+    <div class="msg" id="uMsg"></div>
+  </div>
+  <div class="card">
     <h2>Device</h2>
     <div class="actions"><button class="btn danger" id="rebootBtn">Restart device</button></div>
   </div>
@@ -195,7 +204,7 @@ let S=null, tabChosen=false, autoTime=false;
 
 function show(t){document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t));
  document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
- if(t==='files')loadFiles(); if(t==='watch')loadNear(); if(t==='wifi')loadNets(false); if(t==='settings')loadProxy(true); location.hash=t}
+ if(t==='files')loadFiles(); if(t==='watch')loadNear(); if(t==='wifi')loadNets(false); if(t==='settings'){loadProxy(true);loadUpdate()} location.hash=t}
 $('tabs').onclick=e=>{if(e.target.dataset.t){tabChosen=true;show(e.target.dataset.t)}};
 document.addEventListener('click',e=>{if(e.target.dataset.go){e.preventDefault();tabChosen=true;show(e.target.dataset.go)}});
 
@@ -285,7 +294,24 @@ async function loadProxy(first){
  try{const r=await api('/api/proxy');
    $('reqLog').innerHTML=r.log.length?r.log.map(l=>`<tr><td class="n">${l.url.replace(/</g,'&lt;')}</td><td class="r">${l.status===100?l.http:'err '+l.status}</td><td class="r meta">${l.ms} ms</td><td class="r meta">${Math.max(0,r.now-l.t)}s ago</td></tr>`).join(''):'<tr><td class="meta">None yet.</td></tr>';
  }catch(e){}}
-setInterval(()=>{if($('settings').classList.contains('on'))loadProxy(false)},3000);
+setInterval(()=>{if($('settings').classList.contains('on')){loadProxy(false);loadUpdate()}},3000);
+let upd=null;
+async function loadUpdate(){
+ try{const u=upd=await api('/api/update'), busy=u.state!=='idle', avail=u.kind!=='none';
+  $('uRun').textContent=u.running;
+  $('uLatest').textContent=u.age<0?'not checked yet':u.latest||'none published';
+  $('uCheck').disabled=busy;
+  $('uInstall').style.display=avail&&!busy?'':'none'; $('uInstall').textContent='Install '+u.latest;
+  $('uProg').style.display=u.state==='downloading'?'block':'none'; $('uBar').style.width=u.percent+'%';
+  const t=u.state==='checking'?'Checking…':u.state==='downloading'?'Downloading… '+u.percent+'%':u.state==='restarting'?'Installed. Restarting…':
+   u.error?u.error:u.rolled_back&&avail?u.latest+' did not start properly here, so the previous version was restored. It will not be retried automatically.':
+   u.kind==='manual'?'This release may change how things work, or you are running a development build, so it is not installed automatically.':
+   u.kind==='auto'?'An update is available.':u.age>=0&&u.latest?'Up to date.':'';
+  setMsg('uMsg',t,!busy&&(u.error||u.rolled_back&&avail)?'bad':'');
+ }catch(e){if(upd&&upd.state!=='idle')setMsg('uMsg','Restarting…')}}
+const updPost=async p=>{const r=await post('/api/update/'+p);if(r.ok)loadUpdate();else setMsg('uMsg',r.msg,'bad')};
+$('uCheck').onclick=()=>updPost('check');
+$('uInstall').onclick=()=>{if(confirm('Install '+upd.latest+'? The device will restart.'))updPost('install')};
 $('timeBtn').onclick=async()=>{const r=await post('/api/time',{unix:Math.floor(Date.now()/1000),tz:-new Date().getTimezoneOffset()*60});setMsg('sMsg',r.ok?'Clock set.':r.msg,r.ok?'ok':'bad')};
 $('rebootBtn').onclick=async()=>{if(confirm('Restart the device?')){await post('/api/reboot');setMsg('sMsg','Restarting…')}};
 
