@@ -19,7 +19,7 @@
 extern const char index_html_start[] asm("_binary_index_html_start");
 extern const char index_html_end[]   asm("_binary_index_html_end");
 
-#define FW_VERSION "0.3.0"
+#define FW_VERSION "0.4.0"
 
 /* ------------------------------------------------------------ helpers */
 static esp_err_t send_json(httpd_req_t *r, cJSON *j)
@@ -95,6 +95,8 @@ static esp_err_t h_status(httpd_req_t *r)
     cJSON *wa = cJSON_AddObjectToObject(j, "watch");
     cJSON_AddBoolToObject(wa, "connected", s.ble_connected);
     cJSON_AddBoolToObject(wa, "ready", s.gfdi_ready && s.init_done);
+    cJSON_AddBoolToObject(wa, "notifications", s.notify_ready);
+    cJSON_AddStringToObject(wa, "buttons", s.notify_style);
     cJSON_AddBoolToObject(wa, "need_pin", s.need_pin);
     cJSON_AddBoolToObject(wa, "have_target", s.have_target);
     cJSON_AddStringToObject(wa, "target", s.target);
@@ -106,6 +108,7 @@ static esp_err_t h_status(httpd_req_t *r)
     cJSON_AddNumberToObject(sy, "off", s.cur_off); cJSON_AddNumberToObject(sy, "size", s.cur_size);
     cJSON_AddNumberToObject(sy, "last", s.last_sync_unix);
     cJSON *cf = cJSON_AddObjectToObject(j, "cfg");
+    cJSON_AddBoolToObject(cf, "legacy", s.cfg_legacy);
     cJSON_AddBoolToObject(cf, "archive", s.cfg_archive); cJSON_AddBoolToObject(cf, "alltypes", s.cfg_all_types); cJSON_AddBoolToObject(cf, "autodump", s.cfg_auto_dump);
     cJSON *tm = cJSON_AddObjectToObject(j, "time");
     cJSON_AddBoolToObject(tm, "set", s.time_set); cJSON_AddNumberToObject(tm, "unix", s.unix_now); cJSON_AddNumberToObject(tm, "tz", (int32_t)s.tz_offset);
@@ -204,7 +207,7 @@ static esp_err_t h_config(httpd_req_t *r)
     cJSON *j = read_json(r);
     if (!j) return send_ok(r, false, "bad json");
     const char *k = jstr(j, "key");
-    if (strcmp(k, "archive") && strcmp(k, "alltypes") && strcmp(k, "autodump")) { cJSON_Delete(j); return send_ok(r, false, "unknown key"); }
+    if (strcmp(k, "archive") && strcmp(k, "alltypes") && strcmp(k, "autodump") && strcmp(k, "legacy")) { cJSON_Delete(j); return send_ok(r, false, "unknown key"); }
     app_set_config(k, jbool(j, "value")); cJSON_Delete(j);
     return send_ok(r, true, NULL);
 }
@@ -215,6 +218,29 @@ static esp_err_t h_time(httpd_req_t *r)
     double u = jnum(j, "unix", 0), tz = jnum(j, "tz", 0); cJSON_Delete(j);
     if (u < 1.6e9) return send_ok(r, false, "bad time");
     app_set_time((uint32_t)u, (int32_t)tz, true);
+    return send_ok(r, true, NULL);
+}
+/* {"id":1,"title":"…","body":"…","yes":"Done","no":"Not yet","reply":"https://…"}: shows it on the watch, and posts the
+ * answer to "reply". ok is false when the watch is not there, so that the sender can try another way. */
+static esp_err_t h_notify(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    if (!j) return send_ok(r, false, "bad json");
+    notify_t n = { .id = (uint32_t)jnum(j, "id", 0) };
+    strlcpy(n.title, jstr(j, "title"), sizeof n.title); strlcpy(n.body, jstr(j, "body"), sizeof n.body);
+    strlcpy(n.yes, jstr(j, "yes"), sizeof n.yes); strlcpy(n.no, jstr(j, "no"), sizeof n.no);
+    bool fits = strlen(jstr(j, "reply")) < sizeof n.reply;
+    strlcpy(n.reply, jstr(j, "reply"), sizeof n.reply); cJSON_Delete(j);
+    if (!n.title[0]) return send_ok(r, false, "title required");
+    if (!fits) return send_ok(r, false, "reply is too long");
+    bool ok = app_notify(&n);
+    return send_ok(r, ok, ok ? NULL : "the watch is not connected, or takes no notifications");
+}
+static esp_err_t h_notify_delete(httpd_req_t *r)
+{
+    char q[40] = "", id[16] = "";
+    if (httpd_req_get_url_query_str(r, q, sizeof q) == ESP_OK) httpd_query_key_value(q, "id", id, sizeof id);
+    app_notify_remove(strtoul(id, NULL, 10));
     return send_ok(r, true, NULL);
 }
 static void reboot_cb(void *a) { esp_restart(); }
@@ -316,6 +342,8 @@ void webui_start(void)
     ROUTE("/api/watch/unbond", HTTP_POST, h_unbond);
     ROUTE("/api/config", HTTP_POST, h_config);
     ROUTE("/api/time", HTTP_POST, h_time);
+    ROUTE("/api/notify", HTTP_POST, h_notify);
+    ROUTE("/api/notify", HTTP_DELETE, h_notify_delete);
     ROUTE("/api/reboot", HTTP_POST, h_reboot);
     ROUTE("/api/oauth", HTTP_GET, h_oauth_get);
     ROUTE("/api/oauth", HTTP_POST, h_oauth_post);
