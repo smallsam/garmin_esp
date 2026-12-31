@@ -13,14 +13,17 @@ Developed and tested against a **Garmin Forerunner 935**. The **Forerunner 55** 
 - **Optional archiving.** It can mark files as archived on the watch after a verified download. This is off by default.
 - **Web UI.** Lets you list and download files, trigger a sync, choose which watch to bond with, enter the PIN, configure Wi-Fi and change settings.
 - **Wi-Fi provisioning.** With no saved network the device opens a captive-portal hotspot (`GarminESP-XXXX`) so you can pick your network from a phone.
+- **Notifications with buttons.** `POST /api/notify` shows a message on the watch, and the button that was pressed is posted back to an address of your choice. See [Notifications](#notifications).
 - **Web-request proxy.** Connect IQ web requests (GFDI protobuf `HttpService`) are executed by the ESP32 over HTTP/HTTPS, and the responses are converted back to Garmin's JSON encoding.
 
 ## Supported watches
 
-| Watch | Status |
-| --- | --- |
-| Forerunner 935 | Tested on a real watch |
-| Forerunner 55 | Untested. Support is based on Gadgetbridge, which drives it with the same pairing, Multi-Link/GFDI and file sync protocol and no model-specific handling |
+| Watch | Connection and file sync | Notifications |
+| --- | --- | --- |
+| Forerunner 935 | Tested on a real watch | Not tested on a real watch |
+| Forerunner 55 | Not tested on a real watch | Not tested on a real watch |
+
+Gadgetbridge drives both with the same pairing, Multi-Link/GFDI, file sync and notification messages, and no model-specific handling. So does this firmware.
 
 Other watches that speak the same protocol may work, but nothing else has been tried. If one connects but does not sync, look for the `GATT_DONE` and `DEVINFO` lines on the serial console: they show which Multi-Link characteristics were found and what model the watch reports.
 
@@ -36,6 +39,7 @@ Verified on a real Forerunner 935:
 
 Not yet done or not yet proven:
 
+- **Notifications on a real watch.** The firmware builds, and `tools/test_notify.c` plays the watch's side, but no watch has shown one yet.
 - A real Connect IQ app (for example HassControl) making a request through the proxy. OAuth-style login requests are **not** supported, so use a long-lived access token in the app's settings.
 - Uploading FIT files to a remote service (S3/HTTP), OTA updates, and web UI authentication.
 
@@ -76,6 +80,17 @@ The flash layout is in `partitions.csv`: a 1.5 MB app partition and about 2.4 MB
 
 > **Security note:** the web UI has no authentication and the provisioning hotspot is open. Don't expose the device to untrusted networks.
 
+## Notifications
+
+    curl -X POST http://DEVICE/api/notify -d '{"id": 1, "title": "Feed the chickens", "body": "Have you done this?",
+      "yes": "Done", "no": "Not yet", "reply": "https://example.net/answer"}'
+
+- The reply is `{"ok": true}` once it is on its way, and `{"ok": false}` when the watch is not connected or has not asked for notifications, so the sender can try another way.
+- `yes` and `no` are labels of up to 15 bytes; leave them out for a message without buttons. The same `id` replaces a message, and `DELETE /api/notify?id=1` takes it away.
+- The answer is posted to `reply` as `{"id": 1, "answer": "yes"}`, with `no` or `dismissed` as the other answers. It is tried again for about a minute.
+- Watches know one of two styles of buttons, and no capability flag says which. The first message is offered with named buttons. If the watch fetches it without asking for them, it is offered once more with accept and decline, and that is remembered until the link breaks. `/api/status` shows what the watch turned out to know, as `watch.buttons`: `unknown`, `named` or `accept`. `legacy 1` on the console (or `{"key": "legacy", "value": true}` to `/api/config`) uses accept and decline from the start.
+- To try it without a server: `notify Feed the chickens` on the console, which prints the answer.
+
 ## Serial console
 
 Commands can be typed at the console (460800 baud) or sent through the web UI:
@@ -89,6 +104,7 @@ Commands can be typed at the console (460800 baud) or sent through the web UI:
 | `ls`, `get NAME OFF LEN`, `dump NAME`, `rm NAME\|all` | Inspect and manage stored files |
 | `archive 0\|1`, `alltypes 0\|1`, `autodump 0\|1` | Settings (persisted in NVS) |
 | `wifi ap\|forget\|connect SSID PASS\|scan\|info` | Wi-Fi management (`wifi ap 1` forces the hotspot on) |
+| `notify TEXT`, `legacy 0\|1` | Show a test notification; accept/decline instead of named buttons |
 | `pbtest URL [post]` | Run a proxy request without a watch |
 | `time UNIX TZ_SECONDS` | Set the clock |
 
@@ -98,6 +114,7 @@ Commands can be typed at the console (460800 baud) or sent through the web UI:
 | --- | --- |
 | `main/main.c` | BLE link and pairing, Multi-Link, GFDI dispatch, sync state machine, SPIFFS storage, console |
 | `main/gfdi.[ch]` | CRC16, Garmin COBS framing, stream decoder, message builder |
+| `main/notify.[ch]` | Notifications and their buttons (GFDI 5033-5036) |
 | `main/pbhttp.[ch]`, `main/garmin_json.[ch]` | Protobuf `HttpService` handling and Garmin JSON codec |
 | `main/wifi_mgr.[ch]` | Station/hotspot management, captive portal DNS, credential storage |
 | `main/webui.[ch]`, `main/web/index.html` | HTTP API and the single-page UI |
@@ -110,6 +127,7 @@ Commands can be typed at the console (460800 baud) or sent through the web UI:
 - `tools/extract.py LOG OUTDIR` reassembles files dumped to a serial log and validates them.
 - `tools/lg.sh LOG [n]` shows a readable tail of the log.
 - `tools/decode_pbresp.py HEX` decodes a `pbtest` response. It expects the `test_gjson` binary built at `/tmp/test_gjson`.
+- `tools/test_notify.c` plays the watch against `main/notify.c`; the command is at its top.
 - `tools/test_gfdi.c` and `tools/test_gjson.c` are host-side tests for the framing and JSON codecs. Compile them with a C compiler against `main/gfdi.c` and `main/garmin_json.c`. The JSON test needs cJSON.
 
 ## Credits and licence

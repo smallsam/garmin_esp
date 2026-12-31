@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <dirent.h>
 #include <unistd.h>
 #include "esp_log.h"
@@ -27,6 +28,7 @@
 #include "wifi_mgr.h"
 #include "webui.h"
 #include "pbhttp.h"
+#include "notify.h"
 
 #define TAG "gc"
 void ble_store_config_init(void);
@@ -51,6 +53,7 @@ static const uint8_t CAPS[15] = {0xff,0xff,0x3f,0xef,0xff,0xff,0xff,0xff,0xff,0x
 #define FSZ_MAX 2048
 static bool cfg_archive = false;     /* mark files archived on the watch after a verified download */
 static bool cfg_auto_dump = true;    /* dump new files over serial as base64 */
+static bool cfg_legacy = false;      /* accept/decline on the watch, if it does not show named buttons */
 static bool cfg_all_types = false;   /* also pull monitor/sleep/etc. */
 #define AUTO_SYNC_PERIOD_MS (10 * 60 * 1000)
 static int64_t auto_sync_at;         /* ms timestamp; 0 = none scheduled */
@@ -63,6 +66,7 @@ static void cfg_load(void)
     if (nvs_get_u8(h, "archive", &v) == ESP_OK) cfg_archive = v;
     if (nvs_get_u8(h, "alltypes", &v) == ESP_OK) cfg_all_types = v;
     if (nvs_get_u8(h, "autodump", &v) == ESP_OK) cfg_auto_dump = v;
+    if (nvs_get_u8(h, "legacy", &v) == ESP_OK) cfg_legacy = v;
     size_t l = sizeof target_str;
     if (nvs_get_str(h, "target", target_str, &l) != ESP_OK) target_str[0] = 0;
     uint32_t tz; if (nvs_get_u32(h, "tz", &tz) == ESP_OK) tz_offset = tz;
@@ -103,7 +107,7 @@ static uint16_t h_rx, h_tx;           /* ML notify / write value handles */
 static int gfdi_handle = -1;
 static bool init_done;
 
-typedef enum { EV_NOTIFY, EV_LINK_UP, EV_DISC, EV_CMD, EV_PBTX } ev_kind_t;
+typedef enum { EV_NOTIFY, EV_LINK_UP, EV_DISC, EV_CMD, EV_PBTX, EV_TELL, EV_UNTELL } ev_kind_t;
 typedef struct { uint8_t kind; uint16_t len; uint8_t d[512]; } ev_t;
 static QueueHandle_t evq;
 
@@ -421,6 +425,7 @@ static void on_response(const uint8_t *p, size_t n)
         printf("SUPPORTED_TYPES status=%d count=%d\n", q[0], qn > 1 ? q[1] : -1);
         break;
     case GFDI_PROTOBUF_RESPONSE: pbtx_on_status(q, qn); break;
+    case GFDI_NOTIFICATION_DATA: notify_on_data_status(q, qn); break;
     case GFDI_SET_FILE_FLAG: printf("SET_FILE_FLAG resp status=%d applied=%d\n", q[0], qn > 1 ? q[1] : -1); break;
     default: printf("RESPONSE to %u status=%d\n", orig, q[0]); break;
     }
@@ -524,6 +529,7 @@ static void on_frame(const uint8_t *frame, size_t len, void *ctx)
     case GFDI_DEVICE_INFORMATION: {
         uint16_t proto = n >= 2 ? rd16(p) : 0;
         printf("DEVINFO proto=%u product=%u sw=%u maxpkt=%u\n", proto, n >= 4 ? rd16(p + 2) : 0, n >= 10 ? rd16(p + 8) : 0, n >= 12 ? rd16(p + 10) : 0);
+        notify_set_max_packet(n >= 12 ? rd16(p + 10) : 0);
         /* then three length-prefixed strings: Bluetooth name, device name, model */
         static const char *const what[] = {"btname", "name", "model"};
         for (size_t i = 0, o = 12; i < 3 && o < n && o + 1 + p[o] <= n; o += 1 + p[o], i++) printf("DEVINFO %s='%.*s'\n", what[i], p[o], (const char *)p + o + 1);
@@ -565,6 +571,8 @@ static void on_frame(const uint8_t *frame, size_t len, void *ctx)
         break;
     }
     case GFDI_PROTOBUF_REQUEST: on_protobuf(p, n); break;
+    case GFDI_NOTIFICATION_SUBSCRIPTION: notify_on_subscription(p, n); break;
+    case GFDI_NOTIFICATION_CONTROL: notify_on_control(p, n); break;
     case GFDI_BATTERY_STATUS:
         send_ack(type, ST_ACK);
         break;
@@ -606,6 +614,7 @@ static void on_ml_packet(const uint8_t *d, size_t n)
 
 static void reset_link_state(void)
 {
+    notify_link_down();
     gfdi_handle = -1; init_done = false; auto_sync_at = 0; resync_pending = false;
     if (pbtx.active) { free(pbtx.it.buf); pbtx.active = false; }
     while (pbq_n > 0) free(pbq[--pbq_n].buf);
@@ -614,6 +623,17 @@ static void reset_link_state(void)
     free(cur.dir); memset(&cur, 0, sizeof cur);
     sync_running = false; q_head = q_tail = 0;
     gfdi_decoder_reset(&decoder);
+}
+
+static void stamp(notify_t *n)
+{
+    time_t t = (time_t)unix_now() + (int32_t)tz_offset; struct tm tm; gmtime_r(&t, &tm);
+    strftime(n->when, sizeof n->when, "%Y%m%dT%H%M%S", &tm);
+}
+static void on_answer(const notify_t *n, const char *answer)
+{
+    printf("NOTIFY id=%lu answer=%s\n", (unsigned long)n->id, answer);
+    if (n->reply[0]) pbhttp_answer(n->reply, n->id, answer);
 }
 
 static void handle_cmd(char *line)
@@ -626,6 +646,12 @@ static void handle_cmd(char *line)
     else if (!strncmp(line, "archive ", 8)) { cfg_archive = atoi(line + 8); cfg_save("archive", cfg_archive); printf("archive=%d\n", cfg_archive); }
     else if (!strncmp(line, "alltypes ", 9)) { cfg_all_types = atoi(line + 9); cfg_save("alltypes", cfg_all_types); printf("alltypes=%d\n", cfg_all_types); }
     else if (!strncmp(line, "autodump ", 9)) { cfg_auto_dump = atoi(line + 9); cfg_save("autodump", cfg_auto_dump); printf("autodump=%d\n", cfg_auto_dump); }
+    else if (!strncmp(line, "legacy ", 7)) { cfg_legacy = atoi(line + 7); notify_set_legacy(cfg_legacy); cfg_save("legacy", cfg_legacy); printf("legacy=%d\n", cfg_legacy); }
+    else if (!strncmp(line, "notify ", 7)) {        /* a try from the console; the answer is printed */
+        notify_t n = { .id = 1, .body = "Have you done this?", .yes = "Done", .no = "Not yet" };
+        strlcpy(n.title, line + 7, sizeof n.title); stamp(&n); notify_add(&n);
+        printf("notify %s\n", notify_enabled() ? "sent" : "waits: the watch did not ask for notifications");
+    }
     else if (!strcmp(line, "status")) printf("STATUS conn=%d mtu=%u gfdi=%d init=%d sync=%d heap=%lu\n", conn_h != BLE_HS_CONN_HANDLE_NONE, mtu, gfdi_handle, init_done, sync_running, (unsigned long)esp_get_free_heap_size());
 }
 
@@ -649,6 +675,8 @@ static void gfdi_task(void *arg)
             if (gfdi_handle < 0) { free(it.buf); break; }
             if (pbq_n < 4) { pbq[pbq_n++] = it; pbtx_start_next(); } else free(it.buf);
             break; }
+        case EV_TELL: { notify_t *n; memcpy(&n, ev.d, sizeof n); stamp(n); notify_add(n); free(n); break; }
+        case EV_UNTELL: { uint32_t id; memcpy(&id, ev.d, sizeof id); notify_remove(id); break; }
         case EV_CMD: ev.d[ev.len] = 0; handle_cmd((char *)ev.d); break;
         }
     }
@@ -837,9 +865,21 @@ static void cmd_task(void *p)
 }
 
 /* ---------------------------------------------------------------- app.h API */
+bool app_notify(const notify_t *n)
+{
+    if (conn_h == BLE_HS_CONN_HANDLE_NONE || !notify_enabled()) return false;
+    notify_t *copy = malloc(sizeof *copy);
+    if (!copy) return false;
+    *copy = *n;
+    ev_t e; e.kind = EV_TELL; e.len = sizeof copy; memcpy(e.d, &copy, sizeof copy);
+    if (xQueueSend(evq, &e, pdMS_TO_TICKS(1000)) != pdTRUE) { free(copy); return false; }
+    return true;
+}
+void app_notify_remove(uint32_t id) { post(EV_UNTELL, &id, sizeof id); }
 void app_get_status(app_status_t *s)
 {
     memset(s, 0, sizeof *s);
+    s->notify_ready = notify_enabled(); s->notify_style = notify_style(); s->cfg_legacy = cfg_legacy;
     s->ble_connected = conn_h != BLE_HS_CONN_HANDLE_NONE; s->gfdi_ready = gfdi_handle >= 0; s->init_done = init_done;
     s->sync_running = sync_running; s->need_pin = need_pin; s->have_target = have_target; s->mtu = mtu;
     s->stat_ok = stat_ok; s->stat_fail = stat_fail; s->stat_skip = stat_skip;
@@ -863,6 +903,7 @@ void app_set_config(const char *key, bool v)
     if (!strcmp(key, "archive")) cfg_archive = v;
     else if (!strcmp(key, "alltypes")) cfg_all_types = v;
     else if (!strcmp(key, "autodump")) cfg_auto_dump = v;
+    else if (!strcmp(key, "legacy")) { cfg_legacy = v; notify_set_legacy(v); }
     else return;
     cfg_save(key, v);
 }
@@ -906,6 +947,8 @@ void app_main(void)
     uart_driver_install(UART_NUM_0, 1024, 0, 0, NULL, 0);
     evq = xQueueCreate(10, sizeof(ev_t));
     cfg_load();
+    notify_init(send_gfdi, on_answer);
+    notify_set_legacy(cfg_legacy);
     pbhttp_load();
     storage_init();
     ESP_ERROR_CHECK(nimble_port_init());
