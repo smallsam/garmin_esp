@@ -328,11 +328,15 @@ static void on_new_file(const char *name, const entry_t *e)
 }
 
 /* When the storage gets full, the oldest files of any kind go, but only what a webhook has received. What was never sent, or before this was recorded, is sent first and can go the next time. */
-#define ROOM_FROM 80                    /* percent used */
-#define ROOM_TO   70
-static void make_room(void)
+/* SPIFFS needs a lot of free space to work in. In a simulation with the contents of a real device it refused nearly all new
+ * files from 73% on, whereas with these limits it took 5000 in a row, also when it was jammed before. */
+#define ROOM_FROM 55                    /* percent used */
+#define ROOM_TO   45
+#define ROOM_MAX  65                    /* no more downloads from here on */
+static unsigned used_percent(uint32_t more) { size_t total = 0, used = 0; return esp_spiffs_info("storage", &total, &used) == ESP_OK && total ? (used + more) / (total / 100) : 100; }
+static void make_room(uint32_t need)
 {
-    size_t total = 0, used = 0; if (esp_spiffs_info("storage", &total, &used) != ESP_OK || used < total / 100 * ROOM_FROM) return;
+    size_t total = 0, used = 0; if (esp_spiffs_info("storage", &total, &used) != ESP_OK || used_percent(need) < ROOM_FROM) return;
     char last[16] = ""; int gone = 0, queued = 0;
     for (int i = 0; i < 300 && used > total / 100 * ROOM_TO; i++) {
         DIR *d = opendir("/spiffs"); struct dirent *e; char name[40] = "";
@@ -432,7 +436,7 @@ static void sync_finish(const char *why)
             if (time_set) w.last_sync = last_sync_unix;
             watches_put(&w);
             if (cfg_health) live_start(); else send_state(&w);     /* live_finish sends the state too */
-            make_room();
+            make_room(0);
         }
         auto_sync_at = now_ms() + (resync_pending ? 1000 : done ? AUTO_SYNC_PERIOD_MS : RETRY_SYNC_MS);
         resync_pending = false;
@@ -482,6 +486,8 @@ static void download_next(void)
 {
     while (q_head != q_tail) {
         entry_t e = queue_[q_head++ % 128];
+        make_room(e.size);
+        if (used_percent(e.size) >= ROOM_MAX) { stat_fail++; sync_finish("no room"); return; }       /* uploads go on between syncs, and make some */
         char name[40]; entry_name(&e, name, sizeof name);
         memset(&cur, 0, sizeof cur);
         cur.active = true; cur.e = e; cur.is_dir = false; strlcpy(cur.name, name, sizeof cur.name); cur.last_ms = now_ms();
