@@ -50,6 +50,20 @@ td.n{word-break:break-all}
 td.r{text-align:right;white-space:nowrap}
 a{color:var(--acc)}
 .banner{background:var(--chip);border-left:3px solid var(--warn);padding:10px 12px;border-radius:6px;margin-bottom:12px}
+details.watch{border-top:1px solid var(--line)}
+details.watch:first-child{border-top:0}
+details.watch summary{padding:10px 4px;cursor:pointer}
+details.watch summary:hover{background:var(--chip)}
+details.watch summary .meta{color:var(--mute);font-size:13px;margin-left:6px}
+details.watch table{margin:0 0 8px 18px;width:calc(100% - 18px)}
+.stats{display:flex;gap:28px;flex-wrap:wrap;margin:4px 0 6px}
+.stats b{display:block;font-size:26px;line-height:1.2}
+.stats small{display:block;color:var(--mute)}
+.wst+.wst{border-top:1px solid var(--line);margin-top:10px;padding-top:12px}
+.hook{padding:0 4px 14px}
+select{width:100%;padding:9px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit}
+.hook .in{display:flex;gap:8px}.hook .in button{white-space:nowrap}
+.hook .ck{display:block;margin-top:10px}
 </style>
 </head>
 <body>
@@ -61,6 +75,7 @@ a{color:var(--acc)}
   <button data-t="overview" class="on">Overview</button>
   <button data-t="files">Files</button>
   <button data-t="watch">Watch</button>
+  <button data-t="webhooks">Webhooks</button>
   <button data-t="wifi">Wi-Fi</button>
   <button data-t="settings">Settings</button>
 </nav>
@@ -100,6 +115,10 @@ a{color:var(--acc)}
     <div class="msg" id="ovMsg"></div>
   </div>
   <div class="card">
+    <h2>Steps and heart rate</h2>
+    <div id="health"><div class="sub">Nothing yet. This fills in after a sync.</div></div>
+  </div>
+  <div class="card">
     <h2>Device</h2>
     <div class="row"><span class="k">Network</span><span id="dNet"></span></div>
     <div class="row"><span class="k">Storage</span><span id="dStore"></span></div>
@@ -112,7 +131,7 @@ a{color:var(--acc)}
 <section id="files">
   <div class="card">
     <h2>Stored files</h2>
-    <table id="fileTable"></table>
+    <div id="fileList"></div>
     <div class="msg" id="fMsg"></div>
     <div class="actions"><button class="btn sec" id="fRefresh">Refresh</button><button class="btn danger" id="fDelAll">Delete all</button></div>
   </div>
@@ -130,6 +149,24 @@ a{color:var(--acc)}
     <h2>Nearby Garmin devices</h2>
     <div class="sub" style="margin-bottom:6px">Put the watch in pairing mode, tap it here, then enter the PIN it shows.</div>
     <div class="list" id="nearList"><div class="meta">Scanning…</div></div>
+  </div>
+</section>
+
+<section id="webhooks">
+  <div class="card">
+    <h2>FIT files</h2>
+    <div class="sub">Each new file is posted as it is, with a CloudEvents description in the headers.</div>
+    <div id="hk_files"></div>
+  </div>
+  <div class="card">
+    <h2>Steps and heart rate</h2>
+    <div class="sub">CloudEvents JSON with IEEE 1752.1 and Open mHealth measurements.</div>
+    <div id="hk_health"></div>
+  </div>
+  <div class="card">
+    <h2>Recent deliveries</h2>
+    <div class="sub" id="hkWait"></div>
+    <table id="hkLog"></table>
   </div>
 </section>
 
@@ -160,7 +197,8 @@ a{color:var(--acc)}
   <div class="card">
     <h2>Sync behaviour</h2>
     <label class="toggle"><span>Archive on watch after download<small>Marks files archived so the watch stops offering them. Garmin Connect will not see them afterwards.</small></span><input type="checkbox" data-cfg="archive"></label>
-    <label class="toggle"><span>Download all file types<small>Also pull monitoring, sleep and metrics files, not just activities.</small></span><input type="checkbox" data-cfg="alltypes"></label>
+    <label class="toggle"><span>Steps and heart rate<small>Read today's steps and the current heart rate after each sync, and download the monitoring files with their history. The newest 100 files are kept.</small></span><input type="checkbox" data-cfg="health"></label>
+    <label class="toggle"><span>Sleep and other files<small>Also download sleep and metrics files. They are only stored and sent to webhooks, and stay until you delete them.</small></span><input type="checkbox" data-cfg="alltypes"></label>
     <label class="toggle"><span>Dump files over serial<small>Debug aid: print each new file as base64 on the serial console.</small></span><input type="checkbox" data-cfg="autodump"></label>
   </div>
   <div class="card">
@@ -204,7 +242,7 @@ let S=null, tabChosen=false, autoTime=false;
 
 function show(t){document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t));
  document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
- if(t==='files')loadFiles(); if(t==='watch')loadNear(); if(t==='wifi')loadNets(false); if(t==='settings'){loadProxy(true);loadUpdate()} location.hash=t}
+ if(t==='files')loadFiles(); if(t==='overview')loadHealth(); if(t==='webhooks')loadHooks(true); if(t==='watch')loadNear(); if(t==='wifi')loadNets(false); if(t==='settings'){loadProxy(true);loadUpdate()} location.hash=t}
 $('tabs').onclick=e=>{if(e.target.dataset.t){tabChosen=true;show(e.target.dataset.t)}};
 document.addEventListener('click',e=>{if(e.target.dataset.go){e.preventDefault();tabChosen=true;show(e.target.dataset.go)}});
 
@@ -250,13 +288,69 @@ $('syncBtn').onclick=async()=>{await post('/api/sync');setMsg('ovMsg','Sync requ
 $('discBtn').onclick=async()=>{await post('/api/watch/disconnect');setMsg('ovMsg','Reconnecting…')};
 $('pinSend').onclick=async()=>{const v=$('pin').value;if(!v)return;const r=await post('/api/pin',{pin:+v});setMsg('pinMsg',r.ok?'PIN sent.':r.msg,r.ok?'ok':'bad')};
 
+const MODELS={2691:'Forerunner 935',2833:'Forerunner 935',3869:'Forerunner 55',4033:'Forerunner 55'}; /* Garmin product numbers; the second of each is the Asian edition */
+const folderOpen={};
+const fileRow=f=>`<tr><td class="n"><a href="/files/${f.name}">${f.name}</a></td><td class="r">${fmtB(f.size)}</td><td class="r"><button class="btn danger" data-del="${f.name}">Delete</button></td></tr>`;
 async function loadFiles(){
- try{const l=(await api('/api/files')).sort((a,b)=>b.name.localeCompare(a.name));
-  $('fileTable').innerHTML=l.length?l.map(f=>`<tr><td class="n"><a href="/files/${f.name}">${f.name}</a></td><td class="r">${fmtB(f.size)}</td><td class="r"><button class="btn danger" data-del="${f.name}">Delete</button></td></tr>`).join(''):'<tr><td class="meta">No files yet.</td></tr>';
+ try{const by={};
+  for(const f of (await api('/api/files')).sort((a,b)=>b.name.localeCompare(a.name)))(by[f.serial||0]??=[]).push(f);
+  const ks=Object.keys(by).sort((a,b)=>(a==0)-(b==0)||a-b);
+  $('fileList').innerHTML=ks.map(k=>{const l=by[k],p=l[0].product;
+   const t=k==0?'Unknown watch':`${MODELS[p]||'Garmin product '+p} · ${k}`;
+   return `<details class="watch" data-w="${k}"${folderOpen[k]??ks.length===1?' open':''}><summary><b>${t}</b><span class="meta">${l.length} file${l.length===1?'':'s'}, ${fmtB(l.reduce((s,f)=>s+f.size,0))}</span></summary><table>${l.map(fileRow).join('')}</table></details>`}).join('')||'<div class="sub">No files yet.</div>';
  }catch(e){setMsg('fMsg','Could not load files','bad')}}
-$('fileTable').onclick=async e=>{const n=e.target.dataset.del;if(n&&confirm('Delete '+n+'?')){await api('/api/files?name='+encodeURIComponent(n),{method:'DELETE'});loadFiles()}};
+$('fileList').onclick=async e=>{const s=e.target.closest('summary');if(s){const d=s.parentNode;folderOpen[d.dataset.w]=!d.open;return}
+ const n=e.target.dataset.del;if(n&&confirm('Delete '+n+'?')){await api('/api/files?name='+encodeURIComponent(n),{method:'DELETE'});loadFiles()}};
 $('fRefresh').onclick=loadFiles;
 $('fDelAll').onclick=async()=>{if(confirm('Delete ALL stored files from the device?')){await api('/api/files?name=all',{method:'DELETE'});setTimeout(loadFiles,800)}};
+
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const title=w=>`${w.model||MODELS[w.product]||'Garmin product '+w.product} · ${w.serial}`;
+async function loadHealth(){
+ try{const l=await api('/api/watches');if(!l.length)return;
+  const now=S&&S.time.set?S.time.unix:Date.now()/1000;
+  $('health').innerHTML=l.map(w=>{const s=w.steps,h=w.heart_rate,off=s?Math.floor((now+w.tz)/86400)-s.day:0;
+   const day=s?(off===0?'today':off===1?'yesterday':new Date(s.day*864e5).toISOString().slice(0,10)):'';
+   return `<div class="wst"><b>${esc(title(w))}</b><div class="stats"><div><b>${s?s.value.toLocaleString():'—'}</b>steps ${day}<small>${s?'as of '+fmtT(s.at,w.tz).slice(0,16):'none recorded'}</small></div><div><b>${h?h.value:'—'}</b>bpm<small>${h?'measured '+fmtT(h.at,w.tz).slice(0,16):'none recorded'}</small></div></div><div class="sub">Last sync ${w.last_sync?fmtT(w.last_sync,w.tz).slice(0,16):'not known'}</div></div>`}).join('');
+ }catch(e){}}
+setInterval(()=>{if($('overview').classList.contains('on'))loadHealth()},10000);
+
+let hooks=[];
+const hookForm=(h,w)=>`<div class="hook" data-k="${h.kind}" data-s="${h.serial}">
+ <label class="f">Send to</label><select data-f="mode">${(w?[['global','The endpoint for all watches'],['own','Its own endpoint'],['off','Nowhere']]:[['off','Nowhere'],['own','An endpoint']]).map(([v,t])=>`<option value="${v}"${v===h.mode?' selected':''}>${t}</option>`).join('')}</select>
+ <div data-own${h.mode==='own'?'':' style="display:none"'}>
+ <label class="f">Address</label><input type="text" data-f="url" maxlength="255" autocapitalize="none" autocomplete="off" placeholder="https://example.net/hook" value="${esc(h.url)}">
+ <label class="f">Signing secret (optional)</label><div class="in"><input type="text" data-f="secret" autocapitalize="none" autocomplete="off" placeholder="${h.signed?'stored; leave empty to keep it':'whsec_…'}"><button class="btn sec" data-a="gen">Generate</button></div>
+ ${h.signed?'<label class="ck"><input type="checkbox" data-f="unsign"> Remove the stored secret</label>':''}
+ ${h.kind==='health'?`<label class="ck"><input type="checkbox" data-f="state"${h.state?' checked':''}> Current state after each sync</label><label class="ck"><input type="checkbox" data-f="history"${h.history?' checked':''}> History: every measurement in a sync</label>`:''}
+ ${h.gone?'<div class="msg bad">Stopped: the endpoint answered 410 Gone. Save to start again.</div>':''}</div>
+ <div class="actions"><button class="btn" data-a="save">Save</button><button class="btn sec" data-a="test">Send a test</button><button class="btn sec" data-a="stored">Send what is stored</button></div><div class="msg"></div></div>`;
+const hookSum=h=>h.mode==='global'?'same as all watches':h.mode==='off'?'nowhere':'own endpoint'+(h.gone?', stopped':'');
+async function loadHooks(forms){
+ try{const r=await api('/api/webhooks');hooks=r.hooks;
+  if(forms)for(const k of ['files','health'])$('hk_'+k).innerHTML=r.hooks.filter(h=>h.kind===k).map(h=>{
+   const w=r.watches.find(w=>w.serial===h.serial);
+   return w?`<details class="watch"><summary><b>${esc(title(w))}</b><span class="meta">${hookSum(h)}</span></summary>${hookForm(h,w)}</details>`:`<div><h2 style="margin:14px 4px 0">All watches</h2>${hookForm(h)}</div>`}).join('');
+  $('hkWait').textContent=(r.waiting?r.waiting+' waiting. ':'')+(r.dropped?r.dropped+' given up since the start.':'');
+  $('hkLog').innerHTML=r.log.length?r.log.map(l=>`<tr><td class="n">${esc(l.what)}</td><td class="r">${l.http?chip(l.http,l.http<300?'ok':'bad'):chip('no answer','bad')}</td><td class="r meta">${l.ms} ms</td><td class="r meta">${Math.max(0,r.now-l.t)}s ago</td></tr>`).join(''):'<tr><td class="meta">None yet.</td></tr>';
+ }catch(e){}}
+setInterval(()=>{if($('webhooks').classList.contains('on'))loadHooks(false)},3000);
+$('webhooks').addEventListener('change',e=>{if(e.target.dataset.f==='mode')e.target.closest('.hook').querySelector('[data-own]').style.display=e.target.value==='own'?'':'none'});
+$('webhooks').addEventListener('click',async e=>{
+ const a=e.target.dataset.a;if(!a)return;
+ const f=e.target.closest('.hook'),q=n=>f.querySelector(`[data-f="${n}"]`),msg=(t,c)=>{const m=f.lastElementChild;m.textContent=t;m.className='msg '+(c||'')};
+ const id={kind:f.dataset.k,serial:+f.dataset.s};
+ if(a==='gen'){q('secret').value='whsec_'+btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))));msg('Copy the secret to the receiver now, then save. It is not shown again.');return}
+ try{
+  if(a!=='save'){const r=await post('/api/webhooks/send',{...id,what:a});msg(r.msg||'Queued. The result appears below.',r.ok?'ok':'bad');return}
+  const b={...id,mode:q('mode').value};
+  if(b.mode==='own'){b.url=q('url').value.trim();const s=q('secret').value.trim();if(s)b.secret=s;else if(q('unsign')?.checked)b.secret='';
+   if(id.kind==='health'){b.state=q('state').checked;b.history=q('history').checked}}
+  const r=await post('/api/webhooks',b);
+  if(!r.ok){msg(r.msg,'bad');return}
+  msg('Saved.','ok');q('secret').value='';
+  const m=f.parentNode.querySelector('.meta');if(m)m.textContent=hookSum({mode:b.mode});
+ }catch(x){msg('The device did not answer','bad')}});
 
 async function loadNear(){
  try{const l=await api('/api/watch/nearby');

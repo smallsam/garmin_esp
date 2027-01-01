@@ -363,6 +363,36 @@ void pbhttp_handle(uint16_t req, const uint8_t *smart, size_t len)
 }
 
 /* ---------------------------------------------------------------- init */
+typedef struct { char url[200], body[64]; } answer_t;
+static void answer_task(void *arg)
+{
+    answer_t *a = arg;
+    for (int wait = 2; wait <= 60; wait *= 3) {
+        esp_http_client_config_t c = { .url = a->url, .method = HTTP_METHOD_POST, .timeout_ms = 8000, .crt_bundle_attach = esp_crt_bundle_attach };
+        esp_http_client_handle_t cl = esp_http_client_init(&c);
+        int status = 0;
+        if (cl) {
+            esp_http_client_set_header(cl, "Content-Type", "application/json");
+            esp_http_client_set_post_field(cl, a->body, strlen(a->body));
+            if (esp_http_client_perform(cl) == ESP_OK) status = esp_http_client_get_status_code(cl);
+            esp_http_client_cleanup(cl);
+        }
+        printf("NOTIFY answer %s http=%d\n", a->body, status);
+        if (status >= 200 && status < 500) break;       /* it arrived, or it never will */
+        vTaskDelay(pdMS_TO_TICKS(wait * 1000));
+    }
+    free(a);
+    vTaskDelete(NULL);
+}
+void pbhttp_answer(const char *url, uint32_t id, const char *answer)
+{
+    answer_t *a = calloc(1, sizeof *a);
+    if (!a) return;
+    strlcpy(a->url, url, sizeof a->url);
+    snprintf(a->body, sizeof a->body, "{\"id\":%lu,\"answer\":\"%s\"}", (unsigned long)id, answer);
+    if (xTaskCreate(answer_task, "answer", 8192, a, 4, NULL) != pdPASS) free(a);
+}
+
 void pbhttp_load(void)
 {
     if (!busy) busy = xSemaphoreCreateMutex();

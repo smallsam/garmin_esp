@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include "notify.h"
 
 typedef struct {
     bool ble_connected, gfdi_ready, init_done, sync_running, need_pin, have_target;
@@ -11,7 +12,9 @@ typedef struct {
     char cur_file[40];
     uint32_t cur_off, cur_size;
     uint32_t last_sync_unix;
-    bool cfg_archive, cfg_all_types, cfg_auto_dump, cfg_auto_update;
+    bool notify_ready;                  /* the watch takes notifications */
+    const char *notify_style;           /* which buttons it turned out to know: unknown | named | accept */
+    bool cfg_legacy, cfg_archive, cfg_all_types, cfg_auto_dump, cfg_auto_update, cfg_health;
     char target[18];
     bool time_set;
     uint32_t unix_now, tz_offset;
@@ -24,7 +27,9 @@ void app_command(const char *cmd);              /* same text commands as the ser
 void app_enter_pin(uint32_t pin);
 void app_disconnect(void);
 void app_unbond(void);
-void app_set_config(const char *key, bool value);   /* archive | alltypes | autodump | autoupdate */
+void app_set_config(const char *key, bool value);   /* archive | alltypes | autodump | autoupdate | legacy | health */
 bool app_set_target(const char *addr);               /* "aa:bb:cc:dd:ee:ff" or "" to clear */
 int  app_nearby(app_near_t *out, int max);
+bool app_notify(const notify_t *n);   /* false if the watch is not there to show it */
+void app_notify_remove(uint32_t id);
 void app_set_time(uint32_t unix_utc, int32_t tz_offset_s, bool set_tz);

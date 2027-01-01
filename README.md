@@ -9,19 +9,24 @@ Developed and tested against a **Garmin Forerunner 935**. The **Forerunner 55** 
 ## Features
 
 - **BLE pairing and bonding.** The ESP32 acts as the BLE central. You read the PIN off the watch screen and enter it in the web UI or on the serial console. The bond persists across reboots.
-- **Automatic activity sync.** It syncs on connect, whenever the watch announces a new file, and every 10 minutes. Each download is CRC-checked per chunk. Files are stored in SPIFFS as `<type>_<timestamp>_<index>.fit` and deduplicated by name and size.
+- **Automatic activity sync.** It syncs on connect, whenever the watch announces a new file, and every 10 minutes. Each download is CRC-checked per chunk. Files are stored in SPIFFS as `<type>_<timestamp>_<index>.fit` and deduplicated by name and size. If a second watch has a file of the same name, its serial number is added to the name so neither is overwritten.
 - **Optional archiving.** It can mark files as archived on the watch after a verified download. This is off by default.
-- **Web UI.** Lets you list and download files, trigger a sync, choose which watch to bond with, enter the PIN, configure Wi-Fi and change settings.
+- **Web UI.** Lets you browse files by watch (model and serial number, read from each FIT file) and download them, trigger a sync, choose which watch to bond with, enter the PIN, configure Wi-Fi and change settings.
 - **Wi-Fi provisioning.** With no saved network the device opens a captive-portal hotspot (`GarminESP-XXXX`) so you can pick your network from a phone.
+- **Steps and heart rate.** After each sync the watch is asked for today's step count and the current heart rate, which are shown per watch on the **Overview** tab. The history comes from its monitoring files.
+- **Webhooks.** New FIT files, and steps and heart rate, can be posted to endpoints of your choice: one for all watches, or a different one per watch. See [Webhooks](#webhooks).
+- **Notifications with buttons.** `POST /api/notify` shows a message on the watch, and the button that was pressed is posted back to an address of your choice. See [Notifications](#notifications).
 - **Firmware updates over Wi-Fi.** It checks this repository's GitHub releases daily and installs compatible versions by itself. See [Firmware updates](#firmware-updates).
 - **Web-request proxy.** Connect IQ web requests (GFDI protobuf `HttpService`) are executed by the ESP32 over HTTP/HTTPS, and the responses are converted back to Garmin's JSON encoding.
 
 ## Supported watches
 
-| Watch | Status |
-| --- | --- |
-| Forerunner 935 | Tested on a real watch |
-| Forerunner 55 | Untested. Support is based on Gadgetbridge, which drives it with the same pairing, Multi-Link/GFDI and file sync protocol and no model-specific handling |
+| Watch | Connection and file sync | Notifications |
+| --- | --- | --- |
+| Forerunner 935 | Tested on a real watch | Not tested on a real watch |
+| Forerunner 55 | Not tested on a real watch | Not tested on a real watch |
+
+Gadgetbridge drives both with the same pairing, Multi-Link/GFDI, file sync and notification messages, and no model-specific handling. So does this firmware.
 
 Other watches that speak the same protocol may work, but nothing else has been tried. If one connects but does not sync, look for the `GATT_DONE` and `DEVINFO` lines on the serial console: they show which Multi-Link characteristics were found and what model the watch reports.
 
@@ -31,15 +36,18 @@ Verified on a real Forerunner 935:
 
 - Pairing, bond reuse, Multi-Link GFDI, and the file directory listing.
 - FIT download with CRC checking, SPIFFS storage, deduplication and the archive flag.
+- Today's steps and the current heart rate, read live after a sync.
 - Auto-sync and the reconnect loop. A real activity was synced automatically and decoded with [fitparse](https://github.com/dtcooper/python-fitparse).
 - The Wi-Fi captive portal and provisioning flow, and the web UI.
 - The web-request proxy against real HTTPS and LAN HTTP endpoints, using the built-in `pbtest` self-test (not yet with a real watch app).
 
 Not yet done or not yet proven:
 
+- **Notifications on a real watch.** The firmware builds, and `tools/test_notify.c` plays the watch's side, but no watch has shown one yet.
 - A real Connect IQ app (for example HassControl) making a request through the proxy. OAuth-style login requests are **not** supported, so use a long-lived access token in the app's settings.
 - An over-the-air update on real hardware. The updater has been run in QEMU against a mock release server, including rollback, but not over Wi-Fi alongside Bluetooth.
-- Uploading FIT files to a remote service (S3/HTTP) and web UI authentication.
+- **Webhooks on the device.** Tested on a computer against files from a real Forerunner 935 (`tools/test_webhook.c`), not yet delivered from an ESP32.
+- Web UI authentication.
 
 ## Hardware
 
@@ -115,6 +123,49 @@ The flash layout is in `partitions.csv`: two 1.5 MB app slots for OTA updates an
 
 > **Security note:** the web UI has no authentication and the provisioning hotspot is open. Don't expose the device to untrusted networks.
 
+## Webhooks
+
+Set them on the **Webhooks** tab. FIT files and health data are configured separately. Each has an endpoint for all watches, and every watch can use that one, its own, or none.
+
+| Event type | Sent | Body |
+| --- | --- | --- |
+| `garmin_esp.file.synced` | For each new FIT file | The file (`application/vnd.ant.fit`); the event is in the `ce-*` headers |
+| `garmin_esp.health.state` | After a sync that brought newer data | Steps today and the last heart rate |
+| `garmin_esp.health.history` | For each monitoring file with new measurements | Every step count and heart rate in it |
+| `garmin_esp.test` | With **Send a test** | A short message |
+
+They follow published formats:
+
+- **Envelope:** [CloudEvents 1.0](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/bindings/http-protocol-binding.md). Files use binary mode, health data structured mode (`application/cloudevents+json`).
+- **Steps:** IEEE 1752.1 `physical-activity`, with the steps as `base_movement_quantity`. **Each count is the total since local midnight**, up to `end_date_time`, so take the last one of a day rather than adding them up. In the history, walking and running are counted separately.
+- **Heart rate:** Open mHealth `heart-rate` 2.0; IEEE 1752.1 has no schema for it.
+- **Signing and retries:** [Standard Webhooks](https://www.standardwebhooks.com). With a secret (`whsec_…`), requests carry `webhook-id`, `webhook-timestamp` and `webhook-signature`. The signature covers the body, not the `ce-*` headers.
+
+Any 2xx answer counts as delivered. Otherwise an event is tried up to 10 times over about three days, and `Retry-After` is respected. `410 Gone` stops the endpoint until it is saved again, and redirects are not followed. An event can arrive twice but keeps its `webhook-id`, so use that to skip duplicates. Up to 128 events wait, also across a restart; after that the oldest is dropped. **Send what is stored** queues what is already on the device.
+
+HTTPS certificates are checked against public authorities, so a self-signed endpoint on your network needs plain HTTP.
+
+The same over HTTP: `GET /api/watches`, `GET /api/webhooks`, and
+
+    curl -X POST http://DEVICE/api/webhooks -d '{"kind": "files", "serial": 0, "mode": "own", "url": "https://example.net/fit", "secret": "whsec_…"}'
+
+`kind` is `files` or `health` (which also takes `state` and `history` as booleans), `serial` is a watch or 0 for all, and `mode` is `global`, `own` or `off`.
+
+### Steps and heart rate
+
+These need the watch's monitoring files, which are fetched unless **Settings → Steps and heart rate** is off. The watch writes a new one at every sync, so only the newest 100 are kept. **Settings → Sleep and other files** (`alltypes` on the console) is separate: it adds sleep and metrics files, which are stored until you delete them.
+
+## Notifications
+
+    curl -X POST http://DEVICE/api/notify -d '{"id": 1, "title": "Feed the chickens", "body": "Have you done this?",
+      "yes": "Done", "no": "Not yet", "reply": "https://example.net/answer"}'
+
+- The reply is `{"ok": true}` once it is on its way, and `{"ok": false}` when the watch is not connected or has not asked for notifications, so the sender can try another way.
+- `yes` and `no` are labels of up to 15 bytes; leave them out for a message without buttons. The same `id` replaces a message, and `DELETE /api/notify?id=1` takes it away.
+- The answer is posted to `reply` as `{"id": 1, "answer": "yes"}`, with `no` or `dismissed` as the other answers. It is tried again for about a minute.
+- Watches know one of two styles of buttons, and no capability flag says which. The first message is offered with named buttons. If the watch fetches it without asking for them, it is offered once more with accept and decline, and that is remembered until the link breaks. `/api/status` shows what the watch turned out to know, as `watch.buttons`: `unknown`, `named` or `accept`. `legacy 1` on the console (or `{"key": "legacy", "value": true}` to `/api/config`) uses accept and decline from the start.
+- To try it without a server: `notify Feed the chickens` on the console, which prints the answer.
+
 ## Serial console
 
 Commands can be typed at the console (460800 baud) or sent through the web UI:
@@ -127,8 +178,9 @@ Commands can be typed at the console (460800 baud) or sent through the web UI:
 | `sync`, `status` | Start a sync, show link status |
 | `ls`, `get NAME OFF LEN`, `dump NAME`, `rm NAME\|all` | Inspect and manage stored files |
 | `ota check`, `ota install` | Look for a firmware release, install it |
-| `archive 0\|1`, `alltypes 0\|1`, `autodump 0\|1`, `autoupdate 0\|1` | Settings (persisted in NVS) |
+| `archive 0\|1`, `alltypes 0\|1`, `autodump 0\|1`, `autoupdate 0\|1`, `health 0\|1` | Settings (persisted in NVS) |
 | `wifi ap\|forget\|connect SSID PASS\|scan\|info` | Wi-Fi management (`wifi ap 1` forces the hotspot on) |
+| `notify TEXT`, `legacy 0\|1` | Show a test notification; accept/decline instead of named buttons |
 | `pbtest URL [post]` | Run a proxy request without a watch |
 | `time UNIX TZ_SECONDS` | Set the clock |
 
@@ -138,6 +190,11 @@ Commands can be typed at the console (460800 baud) or sent through the web UI:
 | --- | --- |
 | `main/main.c` | BLE link and pairing, Multi-Link, GFDI dispatch, sync state machine, SPIFFS storage, console |
 | `main/gfdi.[ch]` | CRC16, Garmin COBS framing, stream decoder, message builder |
+| `main/fit.[ch]` | FIT reader: which watch wrote a file, and its messages |
+| `main/health.[ch]` | Steps and heart rate from FIT files, and their webhook payloads |
+| `main/watches.[ch]` | What is known of each watch, in NVS |
+| `main/webhook.[ch]` | Webhook settings, queue, signing and delivery |
+| `main/notify.[ch]` | Notifications and their buttons (GFDI 5033-5036) |
 | `main/pbhttp.[ch]`, `main/garmin_json.[ch]` | Protobuf `HttpService` handling and Garmin JSON codec |
 | `main/wifi_mgr.[ch]` | Station/hotspot management, captive portal DNS, credential storage |
 | `main/ota.[ch]`, `main/version.[ch]` | Firmware updates from GitHub releases, semantic-version policy |
@@ -151,6 +208,9 @@ Commands can be typed at the console (460800 baud) or sent through the web UI:
 - `tools/extract.py LOG OUTDIR` reassembles files dumped to a serial log and validates them.
 - `tools/lg.sh LOG [n]` shows a readable tail of the log.
 - `tools/decode_pbresp.py HEX` decodes a `pbtest` response. It expects the `test_gjson` binary built at `/tmp/test_gjson`.
+- `tools/test_fit.c` tests `main/fit.c` and prints the watch behind any FIT files it is given; the command is at its top.
+- `tools/test_health.c` and `tools/test_webhook.c` test steps, heart rate and webhooks without a device; the commands are at their tops. `tools/host/` stands in for ESP-IDF. If AddressSanitizer prints `DEADLYSIGNAL` without end, run them with `setarch -R`.
+- `tools/test_notify.c` plays the watch against `main/notify.c`; the command is at its top.
 - `tools/test_version.c` is a host-side test for the update policy. The compile command is at the top of the file.
 - `tools/test_gfdi.c` and `tools/test_gjson.c` are host-side tests for the framing and JSON codecs. Compile them with a C compiler against `main/gfdi.c` and `main/garmin_json.c`. The JSON test needs cJSON.
 
