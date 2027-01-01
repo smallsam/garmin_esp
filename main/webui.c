@@ -338,12 +338,13 @@ static esp_err_t h_time(httpd_req_t *r)
 static esp_err_t h_notify_get(httpd_req_t *r)
 {
     app_status_t s; app_get_status(&s);
-    cJSON *j = cJSON_CreateObject(); uint32_t id; char answer[12];
+    cJSON *j = cJSON_CreateObject(); uint32_t watch, id; char answer[12];
+    if (s.init_done && s.watch_serial) cJSON_AddNumberToObject(j, "watch", s.watch_serial); else cJSON_AddNullToObject(j, "watch");
     cJSON_AddBoolToObject(j, "connected", s.init_done); cJSON_AddBoolToObject(j, "ready", s.init_done && s.notify_ready);
     cJSON_AddStringToObject(j, "buttons", s.notify_style); cJSON_AddBoolToObject(j, "can_alert", s.can_alert);
-    if (app_notify_answer(&id, answer)) {
+    if (app_notify_answer(&watch, &id, answer)) {
         cJSON *a = cJSON_AddObjectToObject(j, "answer");
-        cJSON_AddNumberToObject(a, "id", id); cJSON_AddStringToObject(a, "answer", answer);
+        cJSON_AddNumberToObject(a, "watch", watch); cJSON_AddNumberToObject(a, "id", id); cJSON_AddStringToObject(a, "answer", answer);
     }
     return send_json(r, j);
 }
@@ -351,22 +352,26 @@ static esp_err_t h_notify(httpd_req_t *r)
 {
     cJSON *j = read_json(r);
     if (!j) return send_ok(r, false, "bad json");
-    notify_t n = { .id = (uint32_t)jnum(j, "id", 0) };
+    double w = jnum(j, "watch", 0);
+    if (!w) w = strtoul(jstr(j, "watch"), NULL, 10);
+    notify_t n = { .watch = w > 0 && w <= UINT32_MAX ? (uint32_t)w : 0, .id = (uint32_t)jnum(j, "id", 0) };
     strlcpy(n.title, jstr(j, "title"), sizeof n.title); strlcpy(n.body, jstr(j, "body"), sizeof n.body);
     strlcpy(n.yes, jstr(j, "yes"), sizeof n.yes); strlcpy(n.no, jstr(j, "no"), sizeof n.no);
     n.alert = jbool(j, "alert");
     bool fits = strlen(jstr(j, "reply")) < sizeof n.reply;
     strlcpy(n.reply, jstr(j, "reply"), sizeof n.reply); cJSON_Delete(j);
+    if (!n.watch) return send_ok(r, false, "watch required: the serial number of the watch it is for, see /api/watches");
     if (!n.title[0]) return send_ok(r, false, "title required");
     if (!fits) return send_ok(r, false, "reply is too long");
-    bool ok = app_notify(&n);
-    return send_ok(r, ok, ok ? NULL : "the watch is not connected, or takes no notifications");
+    const char *why = app_notify(&n);
+    return send_ok(r, !why, why);
 }
 static esp_err_t h_notify_delete(httpd_req_t *r)
 {
-    char q[40] = "", id[16] = "";
-    if (httpd_req_get_url_query_str(r, q, sizeof q) == ESP_OK) httpd_query_key_value(q, "id", id, sizeof id);
-    app_notify_remove(strtoul(id, NULL, 10));
+    char q[64] = "", id[16] = "", w[16] = "";
+    if (httpd_req_get_url_query_str(r, q, sizeof q) == ESP_OK) { httpd_query_key_value(q, "id", id, sizeof id); httpd_query_key_value(q, "watch", w, sizeof w); }
+    if (!strtoul(w, NULL, 10)) return send_ok(r, false, "watch required");
+    app_notify_remove(strtoul(w, NULL, 10), strtoul(id, NULL, 10));
     return send_ok(r, true, NULL);
 }
 /* ------------------------------------------------------------ debugging: only if switched on, as there is no login */

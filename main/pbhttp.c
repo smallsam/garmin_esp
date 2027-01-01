@@ -384,12 +384,12 @@ static void answer_task(void *arg)
     free(a);
     vTaskDelete(NULL);
 }
-void pbhttp_answer(const char *url, uint32_t id, const char *answer)
+void pbhttp_answer(const char *url, uint32_t watch, uint32_t id, const char *answer)
 {
     answer_t *a = calloc(1, sizeof *a);
     if (!a) return;
     strlcpy(a->url, url, sizeof a->url);
-    snprintf(a->body, sizeof a->body, "{\"id\":%lu,\"answer\":\"%s\"}", (unsigned long)id, answer);
+    snprintf(a->body, sizeof a->body, "{\"id\":%lu,\"watch\":%lu,\"answer\":\"%s\"}", (unsigned long)id, (unsigned long)watch, answer);
     if (xTaskCreate(answer_task, "answer", 8192, a, 4, NULL) != pdPASS) free(a);
 }
 

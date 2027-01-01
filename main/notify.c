@@ -15,6 +15,7 @@ enum { ACT_CUSTOM_1 = 1, ACT_CUSTOM_2 = 2, ACT_DISMISS = 98 };
 
 static notify_t list[KEEP];
 static int count;
+static uint32_t who;                 /* the watch that is connected, 0 = none or not known yet */
 static bool enabled, legacy;         /* legacy: set by hand */
 static enum { UNKNOWN, NAMED, ACCEPT } style;   /* what this watch turned out to know */
 static size_t chunk = CHUNK;
@@ -24,7 +25,8 @@ static uint32_t again; static bool have_again;   /* to offer once more, when the
 static struct { uint8_t d[900]; size_t len, off; uint16_t crc; bool active; } up;
 
 void notify_init(notify_send_fn send, notify_answer_fn answer) { send_frame = send; on_answer = answer; count = 0; notify_link_down(); }
-void notify_link_down(void) { enabled = false; up.active = have_again = false; style = UNKNOWN; chunk = CHUNK; }
+void notify_set_watch(uint32_t serial) { who = serial; }
+void notify_link_down(void) { who = 0; enabled = false; up.active = have_again = false; style = UNKNOWN; chunk = CHUNK; }
 bool notify_enabled(void) { return enabled; }
 void notify_set_legacy(bool on) { legacy = on; }
 void notify_set_max_packet(uint16_t n)
@@ -35,41 +37,42 @@ void notify_set_max_packet(uint16_t n)
 static bool accept_style(void) { return legacy || style == ACCEPT; }
 const char *notify_style(void) { return accept_style() ? "accept" : style == NAMED ? "named" : "unknown"; }
 
-static notify_t *find(uint32_t id)
+static notify_t *find_for(uint32_t watch, uint32_t id)
 {
-    for (int i = 0; i < count; i++) if (list[i].id == id) return &list[i];
+    for (int i = 0; i < count; i++) if (list[i].watch == watch && list[i].id == id) return &list[i];
     return NULL;
 }
-static void drop(uint32_t id)
-{
-    for (int i = 0; i < count; i++) if (list[i].id == id) { memmove(&list[i], &list[i + 1], (count - i - 1) * sizeof list[0]); count--; return; }
-}
+static notify_t *find(uint32_t id) { return who ? find_for(who, id) : NULL; }      /* as the connected watch means it */
+static void drop(notify_t *n) { memmove(n, n + 1, (&list[count] - (n + 1)) * sizeof *n); count--; }
 
 static void send_update(uint8_t op, uint32_t id, const notify_t *n)
 {
     if (!enabled) return;
+    int mine = 0; for (int i = 0; i < count; i++) mine += list[i].watch == who;
     bool buttons = n && (n->yes[0] || n->no[0]);
     uint8_t flags = 0x02 | 0x10;                        /* foreground, can be dismissed */
     if (buttons && accept_style() && n->yes[0]) flags |= 0x08;  /* can be accepted */
     uint8_t b[32]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_NOTIFICATION_UPDATE);
-    gfdi_put8(&m, op); gfdi_put8(&m, flags); gfdi_put8(&m, 0 /* other */); gfdi_put8(&m, count);
+    gfdi_put8(&m, op); gfdi_put8(&m, flags); gfdi_put8(&m, 0 /* other */); gfdi_put8(&m, mine);
     gfdi_put32(&m, id); gfdi_put8(&m, !buttons ? 0 : accept_style() ? 0x03 : 0x02);   /* 1: accept/decline, 2: named */
     send_frame(b, gfdi_msg_finish(&m));
 }
 
 void notify_add(const notify_t *n)
 {
-    notify_t *old = find(n->id);
-    if (old) { *old = *n; send_update(OP_MODIFY, n->id, old); return; }
-    if (count == KEEP) { uint32_t oldest = list[0].id; drop(oldest); send_update(OP_REMOVE, oldest, NULL); }
+    if (!n->watch) return;
+    notify_t *old = find_for(n->watch, n->id);
+    if (old) { *old = *n; if (n->watch == who) send_update(OP_MODIFY, n->id, old); return; }
+    if (count == KEEP) { uint32_t w = list[0].watch, oldest = list[0].id; drop(&list[0]); if (w == who) send_update(OP_REMOVE, oldest, NULL); }
     list[count++] = *n;
-    send_update(OP_ADD, n->id, &list[count - 1]);
+    if (n->watch == who) send_update(OP_ADD, n->id, &list[count - 1]);
 }
-void notify_remove(uint32_t id)
+void notify_remove(uint32_t watch, uint32_t id)
 {
-    if (!find(id)) return;
-    drop(id);
-    send_update(OP_REMOVE, id, NULL);
+    notify_t *n = find_for(watch, id);
+    if (!n) return;
+    drop(n);
+    if (watch == who) send_update(OP_REMOVE, id, NULL);
 }
 
 void notify_on_subscription(const uint8_t *p, size_t n)
@@ -80,7 +83,7 @@ void notify_on_subscription(const uint8_t *p, size_t n)
     gfdi_put8(&m, on); gfdi_put8(&m, n > 1 ? p[1] : 0);
     send_frame(b, gfdi_msg_finish(&m));
     enabled = on;
-    if (on && !was) for (int i = 0; i < count; i++) send_update(OP_ADD, list[i].id, &list[i]);
+    if (on && !was) for (int i = 0; i < count; i++) if (list[i].watch == who) send_update(OP_ADD, list[i].id, &list[i]);
 }
 
 /* ---- What the watch asks about a notification ---- */
@@ -159,7 +162,7 @@ static void answered(uint32_t id, const char *answer)
     notify_t *n = find(id);
     if (!n) return;
     notify_t copy = *n;
-    notify_remove(id);
+    notify_remove(copy.watch, id);
     on_answer(&copy, answer);
 }
 

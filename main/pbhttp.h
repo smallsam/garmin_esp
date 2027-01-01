@@ -4,8 +4,8 @@
 /* Handle a complete Smart protobuf request from the watch. If it is an HTTP service request it is executed
  * asynchronously and answered through gfdi_send_pb_response(); everything else is ignored. */
 void pbhttp_handle(uint16_t req, const uint8_t *smart, size_t len);
-/* Posts {"id":…,"answer":"…"} in a task of its own, and tries again a few times. */
-void pbhttp_answer(const char *url, uint32_t id, const char *answer);
+/* Posts {"id":…,"watch":…,"answer":"…"} in a task of its own, and tries again a few times. */
+void pbhttp_answer(const char *url, uint32_t watch, uint32_t id, const char *answer);
 void pbhttp_load(void);
 /* One outgoing request at a time: there is no memory for two TLS sessions. */
 #include <stdbool.h>

@@ -12,6 +12,7 @@ typedef struct {
     char cur_file[40];
     uint32_t cur_off, cur_size;
     uint32_t last_sync_unix;
+    uint32_t watch_serial;              /* of the connected watch, 0 until it has said */
     bool notify_ready;                  /* the watch takes notifications */
     bool can_alert;                     /* ... and can be made to ring */
     const char *notify_style;           /* which buttons it turned out to know: unknown | named | accept */
@@ -33,7 +34,7 @@ void app_set_config(const char *key, bool value);   /* archive | alltypes | auto
 bool app_set_target(const char *addr);               /* "aa:bb:cc:dd:ee:ff" or "" to clear */
 int  app_nearby(app_near_t *out, int max);
 /* The last answer from the watch: its id, or false if there was none since the start. */
-bool app_notify_answer(uint32_t *id, char answer[12]);
-bool app_notify(const notify_t *n);   /* false if the watch is not there to show it */
-void app_notify_remove(uint32_t id);
+bool app_notify_answer(uint32_t *watch, uint32_t *id, char answer[12]);
+const char *app_notify(const notify_t *n);   /* NULL, or why the watch it is for cannot show it */
+void app_notify_remove(uint32_t watch, uint32_t id);
 void app_set_time(uint32_t unix_utc, int32_t tz_offset_s, bool set_tz);

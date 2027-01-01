@@ -163,7 +163,8 @@ code{font:13px ui-monospace,Menlo,Consolas,monospace}
 <section id="notifications">
   <div class="card">
     <h2>Send a test</h2>
-    <div class="row"><span class="k">Watch</span><span id="nReady"></span></div>
+    <label class="f" for="nWatch">Watch</label><select id="nWatch"></select>
+    <div class="row"><span class="k">State</span><span id="nReady"></span></div>
     <div class="sub" id="nHelp" style="display:none">The watch has not asked for notifications. Turn on phone notifications in the watch's settings, then press Reconnect on the Overview tab.</div>
     <label class="f" for="nTitle">Title</label><input type="text" id="nTitle" maxlength="63" value="Feed the chickens">
     <label class="f" for="nBody">Message</label><input type="text" id="nBody" maxlength="199" value="Have you done this?">
@@ -178,19 +179,20 @@ code{font:13px ui-monospace,Menlo,Consolas,monospace}
     <p>Post JSON to this device. Anything on your network can do it; there is no login.</p>
     <pre id="nCurl"></pre>
     <table>
+      <tr><td><code>watch</code></td><td>Required. Serial number of the watch it is for; <code>GET /api/watches</code> lists them. No other watch gets it.</td></tr>
       <tr><td><code>title</code></td><td>Required. Up to 63 bytes.</td></tr>
       <tr><td><code>body</code></td><td>The message. Up to 199 bytes.</td></tr>
-      <tr><td><code>id</code></td><td>A number you choose. Sending the same one again replaces the message.</td></tr>
+      <tr><td><code>id</code></td><td>A number you choose. Sending the same one again to the same watch replaces the message.</td></tr>
       <tr><td><code>yes</code>, <code>no</code></td><td>Button labels, up to 15 bytes each. Leave both out for a message without buttons.</td></tr>
       <tr><td><code>alert</code></td><td><code>true</code> makes the watch sound and vibrate for 3 seconds. Without it, the watch's own notification settings decide. <code>GET /api/notify</code> shows as <code>can_alert</code> whether yours can do this.</td></tr>
       <tr><td><code>reply</code></td><td>Address the answer is posted to. Up to 199 bytes.</td></tr>
     </table>
     <p class="sub">Accented letters and emoji take more than one byte.</p>
     <h3>Response</h3>
-    <p><code>{"ok":true}</code> means it is on its way to the watch. <code>{"ok":false,"msg":"…"}</code> means it was not sent, for example because the watch is out of range, so you can try another way.</p>
+    <p><code>{"ok":true}</code> means it is on its way to the watch. <code>{"ok":false,"msg":"…"}</code> means it was not sent, for example because that watch is not the one connected right now, so you can try another way. The device is connected to one watch at a time.</p>
     <h3>Answer</h3>
     <p>When a button is pressed, this is posted to <code>reply</code>, and tried again for about a minute if that fails:</p>
-    <pre>{"id": 1, "answer": "yes"}</pre>
+    <pre>{"id": 1, "watch": 1234567890, "answer": "yes"}</pre>
     <p>The answer is <code>yes</code>, <code>no</code> or <code>dismissed</code>. <code>GET /api/notify</code> also shows the last one.</p>
     <h3>Take a message away</h3>
     <pre id="nDel"></pre>
@@ -363,19 +365,27 @@ async function loadHealth(){
  }catch(e){}}
 setInterval(()=>{if($('overview').classList.contains('on'))loadHealth()},10000);
 
-let nId=0;
+let nId=0,nFor=0;
 const nBytes={nTitle:63,nBody:199,nYes:15,nNo:15};
+let nList='';
+function nDocs(){const w=$('nWatch').value||1234567890;
 $('nCurl').textContent=`curl -X POST ${location.origin}/api/notify \\
-  -d '{"id": 1, "title": "Feed the chickens",
+  -d '{"watch": ${w}, "id": 1,
+       "title": "Feed the chickens",
        "body": "Have you done this?",
        "yes": "Done", "no": "Not yet", "alert": true,
        "reply": "https://example.net/answer"}'`;
-$('nDel').textContent=`curl -X DELETE '${location.origin}/api/notify?id=1'`;
+$('nDel').textContent=`curl -X DELETE '${location.origin}/api/notify?watch=${w}&id=1'`}
+$('nWatch').onchange=()=>{nDocs();loadNotify()};
 async function loadNotify(){
- try{const n=await api('/api/notify');
-  $('nReady').innerHTML=n.ready?chip('ready','ok'):chip(n.connected?'not accepting notifications':'not connected','warn');
-  $('nHelp').style.display=n.connected&&!n.ready?'block':'none'; $('nSend').disabled=!n.ready; $('nAlert').disabled=n.ready&&!n.can_alert;
-  if(nId&&n.answer&&n.answer.id===nId){const a=n.answer.answer;
+ try{const n=await api('/api/notify'),l=await api('/api/watches');
+  if(n.watch&&!l.some(w=>w.serial===n.watch))l.push({serial:n.watch,model:'Watch'});
+  const html='<option value="">Choose a watch</option>'+l.map(w=>`<option value="${w.serial}">${esc(title(w))}${w.serial===n.watch?' (connected)':''}</option>`).join('');
+  if(html!==nList){const v=$('nWatch').value;$('nWatch').innerHTML=nList=html;$('nWatch').value=l.some(w=>w.serial==v)?v:'';nDocs()}
+  const w=+$('nWatch').value,here=w&&w===n.watch,ready=here&&n.ready;
+  $('nReady').innerHTML=!w?chip('choose a watch','warn'):ready?chip('ready','ok'):chip(here?'not accepting notifications':'not connected','warn');
+  $('nHelp').style.display=here&&!ready?'block':'none'; $('nSend').disabled=!ready; $('nAlert').disabled=ready&&!n.can_alert;
+  if(nId&&n.answer&&n.answer.id===nId&&n.answer.watch===nFor){const a=n.answer.answer;
    setMsg('nMsg','Answer from the watch: '+(a==='yes'?$('nYes').value||a:a==='no'?$('nNo').value||a:a),'ok');nId=0;$('nRemove').disabled=true}
  }catch(e){}}
 setInterval(()=>{if($('notifications').classList.contains('on'))loadNotify()},2000);
@@ -384,10 +394,10 @@ $('nSend').onclick=async()=>{
  if(long)return setMsg('nMsg',`${document.querySelector(`label[for=${long}]`).textContent} is longer than ${nBytes[long]} bytes.`,'bad');
  if(!$('nTitle').value.trim())return setMsg('nMsg','Enter a title.','bad');
  const id=900000+Math.floor(Math.random()*99999);
- try{const r=await post('/api/notify',{id,title:$('nTitle').value,body:$('nBody').value,yes:$('nYes').value,no:$('nNo').value,alert:$('nAlert').checked&&!$('nAlert').disabled});
-  if(r.ok){nId=id;$('nRemove').disabled=false}
+ try{const watch=+$('nWatch').value,r=await post('/api/notify',{watch,id,title:$('nTitle').value,body:$('nBody').value,yes:$('nYes').value,no:$('nNo').value,alert:$('nAlert').checked&&!$('nAlert').disabled});
+  if(r.ok){nId=id;nFor=watch;$('nRemove').disabled=false}
   setMsg('nMsg',r.ok?'Sent. Look at the watch; the answer shows up here.':'Not sent: '+r.msg,r.ok?'':'bad')}catch(e){setMsg('nMsg','Could not reach the device.','bad')}};
-$('nRemove').onclick=async()=>{try{await api('/api/notify?id='+nId,{method:'DELETE'});nId=0;$('nRemove').disabled=true;setMsg('nMsg','Removed.')}catch(e){setMsg('nMsg','Could not reach the device.','bad')}};
+$('nRemove').onclick=async()=>{try{await api('/api/notify?watch='+nFor+'&id='+nId,{method:'DELETE'});nId=0;$('nRemove').disabled=true;setMsg('nMsg','Removed.')}catch(e){setMsg('nMsg','Could not reach the device.','bad')}};
 
 let hooks=[];
 const hookForm=(h,w)=>`<div class="hook" data-k="${h.kind}" data-s="${h.serial}">

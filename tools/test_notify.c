@@ -17,8 +17,9 @@ static void on_send(const uint8_t *f, size_t n)
 }
 static void on_answer(const notify_t *n, const char *a) { answers++; answer_id = n->id; strcpy(answer, a); assert(!strcmp(n->reply, "https://x/y")); }
 
-static notify_t make(uint32_t id) { notify_t n = { .id = id, .title = "Feed the chickens", .body = "Have you done this?", .yes = "Done", .no = "Not yet", .reply = "https://x/y", .when = "20261231T094500" }; return n; }
-static void subscribe(void) { notify_on_subscription((uint8_t[]){1, 0}, 2); }
+enum { A = 1000001, B = 4000000002u };
+static notify_t make(uint32_t id) { notify_t n = { .watch = A, .id = id, .title = "Feed the chickens", .body = "Have you done this?", .yes = "Done", .no = "Not yet", .reply = "https://x/y", .when = "20261231T094500" }; return n; }
+static void subscribe(void) { notify_set_watch(A); notify_on_subscription((uint8_t[]){1, 0}, 2); }
 static size_t with_id(uint8_t *b, uint8_t cmd, uint32_t id) { b[0] = cmd; for (int i = 0; i < 4; i++) b[1 + i] = id >> (8 * i); return 5; }
 static void act(uint8_t cmd, uint32_t id, uint8_t action) { uint8_t b[8]; size_t n = with_id(b, cmd, id); b[n++] = action; notify_on_control(b, n); }
 
@@ -109,8 +110,27 @@ static void small_packets(void)
     for (int m = 0; m < 700; m += 7) { notify_set_max_packet(m); sent = 0; notify_on_control(b, words(b, 1, false)); collect(all, 1); }
 }
 
+/* Everything is for one watch only, also across a change of watch. */
+static void two_watches(void)
+{
+    uint8_t b[64]; notify_init(on_send, on_answer); subscribe(); sent = answers = 0;
+    notify_t x = make(1), y = make(1); y.watch = B; strcpy(y.title, "For B");
+    notify_add(&y); assert(sent == 0);                     /* B is not here */
+    notify_add(&x); assert(sent == 1 && out[0].p[3] == 1); /* and does not count */
+    sent = 0; notify_remove(B, 2); notify_remove(A, 2); assert(sent == 0);
+    notify_link_down(); notify_set_watch(B); sent = 0; notify_on_subscription((uint8_t[]){1, 0}, 2);
+    assert(sent == 2 && rd32(out[1].p + 4) == 1);          /* only its own */
+    uint8_t all[1000]; size_t len; sent = 0; notify_on_control(b, words(b, 1, true)); size_t n = collect(all, 1);
+    const uint8_t *t = attribute(all, n, 1, &len); assert(len == 5 && !memcmp(t, "For B", 5));
+    sent = 0; notify_remove(A, 1); assert(sent == 0);      /* gone without a word to B */
+    act(128, 1, 1); assert(answers == 1);
+    notify_link_down(); subscribe(); assert(sent == 3);    /* the answer, B's removal, the subscription; nothing is left for A */
+    sent = 0; x.watch = 0; notify_add(&x); assert(sent == 0);
+}
+
 int main(void)
 {
+    two_watches();
     named_watch(); accept_watch(); late_watch(); small_packets();
     uint8_t b[64], all[1000]; size_t n, len; const uint8_t *a;
     notify_init(on_send, on_answer); sent = answers = 0;
@@ -144,7 +164,7 @@ int main(void)
     one = make(3); notify_add(&one); act(128, 3, 98); assert(!strcmp(answer, "dismissed"));
     one = make(4); notify_add(&one); act(2, 4, 1); assert(!strcmp(answer, "dismissed"));
     one = make(5); one.yes[0] = 0; notify_add(&one); answers = 0; act(128, 5, 1); assert(answers == 0);   /* there was no yes */
-    notify_remove(5);
+    notify_remove(A, 5);
 
     /* accept and decline, for older watches */
     notify_set_legacy(true); sent = 0; one = make(6); notify_add(&one);

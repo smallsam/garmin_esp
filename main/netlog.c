@@ -55,10 +55,14 @@ void netlog_start(void)
 {
     if (mem.magic != MAGIC || mem.check != ~mem.pos || mem.pos > 0xf0000000) { mem.pos = 0; mem.check = ~0u; mem.magic = MAGIC; }
     static const esp_vfs_t vfs = { .flags = ESP_VFS_FLAG_DEFAULT, .open = v_open, .close = v_close, .fstat = v_fstat, .write = v_write };
-    serial = open("/dev/console", O_WRONLY);
-    if (serial < 0 || esp_vfs_register("/netlog", &vfs, NULL) != ESP_OK) { printf("NETLOG off\n"); return; }
+    if (esp_vfs_register("/netlog", &vfs, NULL) != ESP_OK) { printf("NETLOG off\n"); return; }
     static char buf[256];
     fflush(stdout);
-    if (!freopen("/netlog/out", "w", stdout)) return;
+    FILE *f = freopen("/netlog/out", "w", stdout);
+    /* Only now, and not before freopen: all users of /dev/console, stderr too, share one descriptor, which each open replaces
+     * and each close closes. freopen closes it. Left like that, its number goes to the next file that is opened, and what
+     * is meant for the console is written into that file. */
+    serial = open("/dev/console", O_RDWR);
+    if (!f) return;
     setvbuf(stdout, buf, _IOLBF, sizeof buf);
 }
