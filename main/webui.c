@@ -10,6 +10,9 @@
 #include "wifi_mgr.h"
 #include "pbhttp.h"
 #include "ota.h"
+#include "fit.h"
+#include "watches.h"
+#include "webhook.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -107,7 +110,7 @@ static esp_err_t h_status(httpd_req_t *r)
     cJSON_AddNumberToObject(sy, "off", s.cur_off); cJSON_AddNumberToObject(sy, "size", s.cur_size);
     cJSON_AddNumberToObject(sy, "last", s.last_sync_unix);
     cJSON *cf = cJSON_AddObjectToObject(j, "cfg");
-    cJSON_AddBoolToObject(cf, "legacy", s.cfg_legacy);
+    cJSON_AddBoolToObject(cf, "legacy", s.cfg_legacy); cJSON_AddBoolToObject(cf, "health", s.cfg_health);
     cJSON_AddBoolToObject(cf, "archive", s.cfg_archive); cJSON_AddBoolToObject(cf, "alltypes", s.cfg_all_types); cJSON_AddBoolToObject(cf, "autodump", s.cfg_auto_dump); cJSON_AddBoolToObject(cf, "autoupdate", s.cfg_auto_update);
     cJSON *tm = cJSON_AddObjectToObject(j, "time");
     cJSON_AddBoolToObject(tm, "set", s.time_set); cJSON_AddNumberToObject(tm, "unix", s.unix_now); cJSON_AddNumberToObject(tm, "tz", (int32_t)s.tz_offset);
@@ -125,17 +128,21 @@ static esp_err_t h_status(httpd_req_t *r)
 /* ------------------------------------------------------------ files */
 static esp_err_t h_files(httpd_req_t *r)
 {
-    cJSON *arr = cJSON_CreateArray();
-    DIR *d = opendir("/spiffs"); struct dirent *e;
+    /* written as it goes: there can be too many files to hold the list in memory */
+    httpd_resp_set_type(r, "application/json"); httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+    DIR *d = opendir("/spiffs"); struct dirent *e; const char *sep = "[";
     while (d && (e = readdir(d))) {
         char p[300]; struct stat st; snprintf(p, sizeof p, "/spiffs/%s", e->d_name);
-        if (stat(p, &st) != 0) continue;
-        cJSON *o = cJSON_CreateObject();
-        cJSON_AddStringToObject(o, "name", e->d_name); cJSON_AddNumberToObject(o, "size", st.st_size);
-        cJSON_AddItemToArray(arr, o);
+        if (stat(p, &st) != 0 || !good_name(e->d_name)) continue;
+        fit_id_t id; char o[200];
+        int n = snprintf(o, sizeof o, "%s{\"name\":\"%.31s\",\"size\":%ld", sep, e->d_name, (long)st.st_size);
+        if (fit_read_id(p, &id)) n += snprintf(o + n, sizeof o - n, ",\"product\":%u,\"serial\":%lu", id.product, (unsigned long)id.serial);
+        snprintf(o + n, sizeof o - n, "}"); sep = ",";
+        if (httpd_resp_sendstr_chunk(r, o) != ESP_OK) { closedir(d); return ESP_FAIL; }
     }
     if (d) closedir(d);
-    return send_json(r, arr);
+    httpd_resp_sendstr_chunk(r, *sep == '[' ? "[]" : "]");
+    return httpd_resp_sendstr_chunk(r, NULL);
 }
 
 static esp_err_t h_file_get(httpd_req_t *r)
@@ -167,6 +174,112 @@ static esp_err_t h_file_delete(httpd_req_t *r)
     if (!good_name(name)) return send_ok(r, false, "bad name");
     char path[64]; snprintf(path, sizeof path, "/spiffs/%s", name);
     return send_ok(r, unlink(path) == 0, NULL);
+}
+
+/* ------------------------------------------------------------ steps and heart rate, webhooks */
+static void add_watch(cJSON *o, const watch_t *w)
+{
+    const char *model = fit_model(w->product);
+    cJSON_AddNumberToObject(o, "serial", w->serial); cJSON_AddNumberToObject(o, "product", w->product);
+    if (model) cJSON_AddStringToObject(o, "model", model);
+}
+static esp_err_t h_watches(httpd_req_t *r)
+{
+    watch_t w[WATCHES_MAX]; int n = watches_list(w);
+    cJSON *arr = cJSON_CreateArray();
+    for (int i = 0; i < n; i++) {
+        cJSON *o = cJSON_CreateObject(); add_watch(o, &w[i]); cJSON_AddItemToArray(arr, o);
+        cJSON_AddNumberToObject(o, "tz", w[i].tz_min * 60); cJSON_AddNumberToObject(o, "last_sync", w[i].last_sync);
+        if (w[i].steps_at) {
+            cJSON *s = cJSON_AddObjectToObject(o, "steps");
+            cJSON_AddNumberToObject(s, "value", health_steps(&w[i])); cJSON_AddNumberToObject(s, "at", w[i].steps_at); cJSON_AddNumberToObject(s, "day", w[i].day);
+        }
+        if (w[i].hr_at) {
+            cJSON *h = cJSON_AddObjectToObject(o, "heart_rate");
+            cJSON_AddNumberToObject(h, "value", w[i].hr); cJSON_AddNumberToObject(h, "at", w[i].hr_at);
+        }
+    }
+    return send_json(r, arr);
+}
+
+static const char *const KIND[] = { "files", "health" }, *const MODE[] = { "global", "own", "off" };
+static void add_hook(cJSON *arr, hook_kind_t k, uint32_t serial)
+{
+    hook_t h; hook_get(k, serial, &h);
+    cJSON *o = cJSON_CreateObject(); cJSON_AddItemToArray(arr, o);
+    cJSON_AddStringToObject(o, "kind", KIND[k]); cJSON_AddNumberToObject(o, "serial", serial); cJSON_AddStringToObject(o, "mode", MODE[h.mode]);
+    cJSON_AddStringToObject(o, "url", h.url); cJSON_AddBoolToObject(o, "signed", h.secret[0]); cJSON_AddBoolToObject(o, "gone", h.gone);
+    if (k == HOOK_HEALTH) { cJSON_AddBoolToObject(o, "history", h.history); cJSON_AddBoolToObject(o, "state", h.state); }
+}
+static esp_err_t h_hooks(httpd_req_t *r)
+{
+    watch_t w[WATCHES_MAX]; int n = watches_list(w);
+    cJSON *j = cJSON_CreateObject(), *arr = cJSON_AddArrayToObject(j, "watches"), *hk = cJSON_AddArrayToObject(j, "hooks");
+    for (int i = 0; i < n; i++) { cJSON *o = cJSON_CreateObject(); add_watch(o, &w[i]); cJSON_AddItemToArray(arr, o); }
+    for (int k = 0; k < HOOK_KINDS; k++) { add_hook(hk, k, 0); for (int i = 0; i < n; i++) add_hook(hk, k, w[i].serial); }
+    uint32_t dropped; cJSON_AddNumberToObject(j, "waiting", hook_queue(&dropped)); cJSON_AddNumberToObject(j, "dropped", dropped);
+    cJSON_AddNumberToObject(j, "now", esp_timer_get_time() / 1000000);
+    hook_log_t l[8]; n = hook_log(l, 8); arr = cJSON_AddArrayToObject(j, "log");
+    for (int i = 0; i < n; i++) {
+        cJSON *o = cJSON_CreateObject(); cJSON_AddItemToArray(arr, o);
+        cJSON_AddNumberToObject(o, "t", l[i].uptime_s); cJSON_AddNumberToObject(o, "serial", l[i].serial); cJSON_AddStringToObject(o, "what", l[i].what);
+        cJSON_AddNumberToObject(o, "http", l[i].http); cJSON_AddNumberToObject(o, "ms", l[i].ms);
+    }
+    return send_json(r, j);
+}
+/* "kind" and "serial" of a request: 0 for all watches */
+static bool hook_target(cJSON *j, hook_kind_t *k, uint32_t *serial)
+{
+    double s = jnum(j, "serial", 0); watch_t w;
+    if (!strcmp(jstr(j, "kind"), "files")) *k = HOOK_FILES; else if (!strcmp(jstr(j, "kind"), "health")) *k = HOOK_HEALTH; else return false;
+    if (s < 0 || s > 4294967295.0) return false;
+    *serial = (uint32_t)s;
+    return !*serial || watches_get(*serial, &w);
+}
+/* {"kind":"files|health","serial":0,"mode":"global|own|off","url":"…","secret":"whsec_…","history":true,"state":true}
+ * Without "secret" the one that is stored stays; an empty one removes it. */
+static esp_err_t h_hook_set(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    if (!j) return send_ok(r, false, "bad json");
+    hook_kind_t k; uint32_t serial; hook_t h; const char *err = NULL, *mode = jstr(j, "mode");
+    if (!hook_target(j, &k, &serial)) { cJSON_Delete(j); return send_ok(r, false, "unknown kind or watch"); }
+    hook_get(k, serial, &h); h.gone = false;
+    if (!strcmp(mode, "own")) h.mode = HOOK_OWN; else if (!strcmp(mode, "off")) h.mode = HOOK_OFF;
+    else if (!strcmp(mode, "global") && serial) h.mode = HOOK_GLOBAL; else err = "unknown mode";
+    if (cJSON_HasObjectItem(j, "url")) { if (strlcpy(h.url, jstr(j, "url"), sizeof h.url) >= sizeof h.url) err = "The address is too long"; }
+    if (cJSON_HasObjectItem(j, "secret")) { if (strlcpy(h.secret, jstr(j, "secret"), sizeof h.secret) >= sizeof h.secret) err = "The secret is too long"; }
+    if (cJSON_HasObjectItem(j, "history")) h.history = jbool(j, "history");
+    if (cJSON_HasObjectItem(j, "state")) h.state = jbool(j, "state");
+    cJSON_Delete(j);
+    if (!err) err = hook_set(k, serial, &h);
+    return send_ok(r, !err, err);
+}
+/* {"kind":…,"serial":…,"what":"test|stored"}: a test event, or everything that is stored on the device */
+static esp_err_t h_hook_send(httpd_req_t *r)
+{
+    cJSON *j = read_json(r);
+    if (!j) return send_ok(r, false, "bad json");
+    hook_kind_t k; uint32_t serial; bool known = hook_target(j, &k, &serial), stored = !strcmp(jstr(j, "what"), "stored"); cJSON_Delete(j);
+    if (!known) return send_ok(r, false, "unknown kind or watch");
+    if (!stored) { bool ok = hook_test(k, serial); return send_ok(r, ok, ok ? NULL : "No endpoint is active here"); }
+    hook_t h; int n = 0; DIR *d = opendir("/spiffs"); struct dirent *e;
+    while (d && (e = readdir(d))) {
+        char p[300]; fit_id_t id; snprintf(p, sizeof p, "/spiffs/%s", e->d_name);
+        if ((k == HOOK_HEALTH && e->d_name[0] != 'm') || !fit_read_id(p, &id) || (serial && id.serial != serial) || !hook_active(k, id.serial, &h)) continue;
+        if (k == HOOK_FILES) hook_file(id.serial, e->d_name);
+        else {
+            watch_t w = { .serial = id.serial }; health_found_t f;
+            if (!h.history || !health_ingest(p, &w, &f) || !(f.hr || f.steps)) continue;
+            hook_history(id.serial, e->d_name);
+        }
+        n++;
+    }
+    if (d) closedir(d);
+    watch_t w[WATCHES_MAX]; int c = k == HOOK_HEALTH ? watches_list(w) : 0;
+    for (int i = 0; i < c; i++) if ((!serial || w[i].serial == serial) && hook_active(k, w[i].serial, &h) && h.state) { hook_state(w[i].serial); n++; }
+    char msg[60]; snprintf(msg, sizeof msg, n ? "%d queued" : "Nothing to send", n);
+    return send_ok(r, n > 0, msg);
 }
 
 /* ------------------------------------------------------------ watch control */
@@ -206,7 +319,7 @@ static esp_err_t h_config(httpd_req_t *r)
     cJSON *j = read_json(r);
     if (!j) return send_ok(r, false, "bad json");
     const char *k = jstr(j, "key");
-    if (strcmp(k, "archive") && strcmp(k, "alltypes") && strcmp(k, "autodump") && strcmp(k, "autoupdate") && strcmp(k, "legacy")) { cJSON_Delete(j); return send_ok(r, false, "unknown key"); }
+    if (strcmp(k, "archive") && strcmp(k, "alltypes") && strcmp(k, "autodump") && strcmp(k, "autoupdate") && strcmp(k, "legacy") && strcmp(k, "health")) { cJSON_Delete(j); return send_ok(r, false, "unknown key"); }
     app_set_config(k, jbool(j, "value")); cJSON_Delete(j);
     return send_ok(r, true, NULL);
 }
@@ -347,13 +460,17 @@ static esp_err_t h_oauth_post(httpd_req_t *r)
 void webui_start(void)
 {
     httpd_config_t c = HTTPD_DEFAULT_CONFIG();
-    c.max_uri_handlers = 32; c.stack_size = 9216; c.lru_purge_enable = true; c.max_open_sockets = 7;
+    c.max_uri_handlers = 36; c.stack_size = 9216; c.lru_purge_enable = true; c.max_open_sockets = 7;
     c.uri_match_fn = httpd_uri_match_wildcard;
     httpd_handle_t srv;
     if (httpd_start(&srv, &c) != ESP_OK) { printf("WEB_FAIL\n"); return; }
     ROUTE("/", HTTP_GET, h_index);
     ROUTE("/api/status", HTTP_GET, h_status);
     ROUTE("/api/files", HTTP_GET, h_files);
+    ROUTE("/api/watches", HTTP_GET, h_watches);
+    ROUTE("/api/webhooks", HTTP_GET, h_hooks);
+    ROUTE("/api/webhooks", HTTP_POST, h_hook_set);
+    ROUTE("/api/webhooks/send", HTTP_POST, h_hook_send);
     ROUTE("/api/files", HTTP_DELETE, h_file_delete);
     ROUTE("/files/*", HTTP_GET, h_file_get);
     ROUTE("/api/sync", HTTP_POST, h_sync);

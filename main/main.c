@@ -24,12 +24,15 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "gfdi.h"
+#include "fit.h"
 #include "app.h"
 #include "wifi_mgr.h"
 #include "webui.h"
 #include "pbhttp.h"
 #include "notify.h"
 #include "ota.h"
+#include "watches.h"
+#include "webhook.h"
 
 #define TAG "gc"
 void ble_store_config_init(void);
@@ -51,12 +54,17 @@ static int64_t last_rescan_ms;
 static const uint8_t CAPS[15] = {0xff,0xff,0x3f,0xef,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x03};
 #define ML_CLIENT_ID 2ULL
 #define SVC_GFDI 1
+#define SVC_LIVE_HR 6
+#define SVC_LIVE_STEPS 7
+#define LIVE_MS 20000                 /* how long to wait for them after a sync */
 #define FSZ_MAX 2048
 static bool cfg_archive = false;     /* mark files archived on the watch after a verified download */
 static bool cfg_auto_dump = true;    /* dump new files over serial as base64 */
 static bool cfg_legacy = false;      /* accept/decline on the watch, if it does not show named buttons */
 static bool cfg_auto_update = true;  /* install compatible firmware releases unattended */
-static bool cfg_all_types = false;   /* also pull monitor/sleep/etc. */
+static bool cfg_health = true;       /* pull monitoring files for steps and heart rate */
+#define MONITOR_KEEP 100              /* of those, how many stay stored */
+static bool cfg_all_types = false;   /* also pull sleep and the like; monitoring files go by cfg_health alone */
 #define AUTO_SYNC_PERIOD_MS (10 * 60 * 1000)
 static int64_t auto_sync_at;         /* ms timestamp; 0 = none scheduled */
 static bool resync_pending;
@@ -70,6 +78,7 @@ static void cfg_load(void)
     if (nvs_get_u8(h, "autodump", &v) == ESP_OK) cfg_auto_dump = v;
     if (nvs_get_u8(h, "legacy", &v) == ESP_OK) cfg_legacy = v;
     if (nvs_get_u8(h, "autoupdate", &v) == ESP_OK) cfg_auto_update = v;
+    if (nvs_get_u8(h, "health", &v) == ESP_OK) cfg_health = v;
     size_t l = sizeof target_str;
     if (nvs_get_str(h, "target", target_str, &l) != ESP_OK) target_str[0] = 0;
     uint32_t tz; if (nvs_get_u32(h, "tz", &tz) == ESP_OK) tz_offset = tz;
@@ -171,7 +180,7 @@ static void send_sysevent(uint8_t ev)
 /* ---------------------------------------------------------------- storage */
 static void storage_init(void)
 {
-    esp_vfs_spiffs_conf_t c = { .base_path = "/spiffs", .partition_label = "storage", .max_files = 4, .format_if_mount_failed = true };
+    esp_vfs_spiffs_conf_t c = { .base_path = "/spiffs", .partition_label = "storage", .max_files = 6, .format_if_mount_failed = true };
     esp_err_t r = esp_vfs_spiffs_register(&c);
     size_t total = 0, used = 0;
     if (r == ESP_OK) esp_spiffs_info("storage", &total, &used);
@@ -223,11 +232,16 @@ static void list_files(void)
 
 static void remove_files(const char *which)
 {
-    DIR *d = opendir("/spiffs"); struct dirent *e; char names[64][40]; int n = 0;
-    while (d && (e = readdir(d)) && n < 64) if (!strcmp(which, "all") || !strcmp(which, e->d_name)) strlcpy(names[n++], e->d_name, 40);
-    if (d) closedir(d);
-    for (int i = 0; i < n; i++) { char p[64]; snprintf(p, sizeof p, "/spiffs/%s", names[i]); unlink(p); }
-    printf("RM %d files\n", n);
+    char names[32][40]; int n, total = 0;
+    do {
+        DIR *d = opendir("/spiffs"); struct dirent *e; int gone = 0; n = 0;
+        while (d && n < 32 && (e = readdir(d))) if (!strcmp(which, "all") || !strcmp(which, e->d_name)) strlcpy(names[n++], e->d_name, 40);
+        if (d) closedir(d);
+        for (int i = 0; i < n; i++) { char p[64]; snprintf(p, sizeof p, "/spiffs/%s", names[i]); gone += unlink(p) == 0; }
+        total += gone;
+        if (!gone) break;
+    } while (n == 32);
+    printf("RM %d files\n", total);
 }
 
 /* ---------------------------------------------------------------- file sync */
@@ -243,6 +257,10 @@ static struct {
 } cur;
 static bool sync_running;
 static int stat_ok, stat_fail, stat_skip;
+static bool monitor_gap;        /* a monitoring file is missing in this run: do not mark later ones as seen */
+static uint16_t watch_product;
+static uint32_t state_at, state_of;     /* how recent the state was that the webhook got last, and of which watch */
+static uint32_t watch_serial;   /* unit id of the connected watch, 0 until it has introduced itself */
 
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 
@@ -250,16 +268,128 @@ static bool wanted(uint8_t dtype, uint8_t sub)
 {
     if (dtype != 128) return false;
     if (sub == 4) return true;                     /* activity */
-    return cfg_all_types && (sub == 32 || sub == 49 || sub == 44 || sub == 41 || sub == 28 || sub == 15 || sub == 38);
+    if (sub == 32) return cfg_health;              /* monitoring */
+    return cfg_all_types && (sub == 49 || sub == 44 || sub == 41 || sub == 28 || sub == 15 || sub == 38);
 }
 
 static void entry_name(const entry_t *e, char *out, size_t n)
 {
     char t = e->sub == 4 ? 'a' : e->sub == 32 ? 'm' : e->sub == 49 ? 's' : 'f';
     snprintf(out, n, "%c_%08lx_%04x.fit", t, (unsigned long)e->ts, e->idx);
+    /* two watches can use the same time and index: leave the other one's file alone */
+    char path[64]; snprintf(path, sizeof path, "/spiffs/%s", out);
+    fit_id_t id;
+    if (watch_serial && fit_read_id(path, &id) && id.serial != watch_serial)
+        snprintf(out, n, "%c_%08lx_%04x_%08lx.fit", t, (unsigned long)e->ts, e->idx, (unsigned long)watch_serial);
+}
+
+static bool have_file(const entry_t *e)
+{
+    char name[40], path[64]; struct stat st;
+    entry_name(e, name, sizeof name); snprintf(path, sizeof path, "/spiffs/%s", name);
+    return stat(path, &st) == 0 && (uint32_t)st.st_size == e->size;
 }
 
 static void download_next(void);
+
+/* A new file is stored: take in what it measures, and tell the webhooks. */
+static void on_new_file(const char *name, const entry_t *e)
+{
+    char path[64]; snprintf(path, sizeof path, "/spiffs/%s", name);
+    fit_id_t id; if (!fit_read_id(path, &id)) { printf("FIT %s has no serial number\n", name); return; }
+    watch_t w = { 0 }; health_found_t found;
+    if (!watches_get(id.serial, &w)) { w.serial = id.serial; w.tz_min = (int32_t)tz_offset / 60; }
+    if (id.product) w.product = id.product;
+    uint32_t walk = w.walk, run = w.run; int32_t day = w.day;
+    bool ok = (e->sub == 4 || e->sub == 32) && health_ingest(path, &w, &found);
+    if (e->sub == 32 && e->ts > w.mon_seen && !monitor_gap) w.mon_seen = e->ts;
+    watches_put(&w);
+    hook_file(id.serial, name);
+    /* each sync cuts a new monitoring file, which begins with the count so far: that alone is no news */
+    if (ok && e->sub == 32 && (found.hr || (found.steps && (w.walk != walk || w.run != run || w.day != day)))) hook_history(id.serial, name);
+}
+
+/* There is a new monitoring file with every sync, so only the latest are kept. They are not fetched again: see mon_seen. */
+static void prune_monitor(void)
+{
+    for (int deleted = 0; deleted < 20; deleted++) {
+        DIR *d = opendir("/spiffs"); struct dirent *e; char oldest[40] = ""; int n = 0;
+        while (d && (e = readdir(d))) {
+            if (strncmp(e->d_name, "m_", 2)) continue;
+            n++;
+            if (!oldest[0] || strcmp(e->d_name, oldest) < 0) strlcpy(oldest, e->d_name, sizeof oldest);
+        }
+        if (d) closedir(d);
+        char p[64]; snprintf(p, sizeof p, "/spiffs/%s", oldest);
+        fit_id_t id; watch_t w;
+        if (n <= MONITOR_KEEP || hook_waiting(oldest)) return;
+        if (fit_read_id(p, &id) && watches_get(id.serial, &w) && strtoul(oldest + 2, NULL, 16) > w.mon_seen) return;
+        printf("PRUNE %s\n", oldest); unlink(p);
+    }
+}
+
+/* First start with this firmware: learn from the files that are already here. */
+static void learn_stored(void)
+{
+    watch_t have[WATCHES_MAX];
+    if (watches_list(have)) return;
+    DIR *d = opendir("/spiffs"); struct dirent *e;
+    while (d && (e = readdir(d))) {
+        char p[300]; snprintf(p, sizeof p, "/spiffs/%s", e->d_name);
+        fit_id_t id; watch_t w = { 0 }; health_found_t found;
+        if (!fit_read_id(p, &id)) continue;
+        if (!watches_get(id.serial, &w)) { w.serial = id.serial; w.product = id.product; w.tz_min = (int32_t)tz_offset / 60; }
+        if (e->d_name[0] == 'm' || e->d_name[0] == 'a') health_ingest(p, &w, &found);
+        watches_put(&w);
+    }
+    if (d) closedir(d);
+}
+
+/* After each sync the watch is asked for today's steps and the heart rate of this moment: monitoring files lag behind, and
+ * some days there are none. The two services are closed again at once, as the watch would go on measuring. */
+static struct { bool active; int64_t until; int h_hr, h_steps; int64_t steps; uint8_t hr; } live;
+
+static void send_state(const watch_t *w)
+{
+    uint32_t at = w->steps_at > w->hr_at ? w->steps_at : w->hr_at;
+    if (at != state_at || w->serial != state_of) hook_state(w->serial);
+    state_at = at; state_of = w->serial;
+}
+static void live_start(void)
+{
+    if (live.active) return;
+    memset(&live, 0, sizeof live); live.active = true; live.steps = -1; live.until = now_ms() + LIVE_MS;
+    send_ml_ctl(0, SVC_LIVE_STEPS, 0, true); send_ml_ctl(0, SVC_LIVE_HR, 0, true);
+}
+static void live_finish(void)
+{
+    if (!live.active) return;
+    live.active = false;
+    printf("LIVE steps=%ld hr=%u\n", (long)live.steps, live.hr);
+    if (conn_h != BLE_HS_CONN_HANDLE_NONE) {
+        if (live.h_steps) send_ml_ctl(2, SVC_LIVE_STEPS, live.h_steps, true);
+        if (live.h_hr) send_ml_ctl(2, SVC_LIVE_HR, live.h_hr, true);
+    }
+    watch_t w;
+    if (!watches_get(watch_serial, &w)) return;
+    if (time_set && (live.steps >= 0 || live.hr)) { w.tz_min = (int32_t)tz_offset / 60; health_live(&w, unix_now(), live.steps, live.hr); watches_put(&w); }
+    send_state(&w);
+}
+static void live_registered(uint16_t svc, uint8_t status, uint8_t h)
+{
+    if (status) return;
+    if (!live.active) { send_ml_ctl(2, svc, h, true); return; }     /* too late */
+    if (svc == SVC_LIVE_STEPS) live.h_steps = h; else live.h_hr = h;
+}
+static bool live_data(const uint8_t *d, size_t n)
+{
+    if (!live.active || !d[0]) return false;
+    if (d[0] == live.h_steps) { if (n >= 5) live.steps = rd32(d + 1); }
+    else if (d[0] == live.h_hr) { if (n >= 3 && d[2]) live.hr = d[2]; }
+    else return false;
+    if (live.steps >= 0 && live.hr) live_finish();
+    return true;
+}
 
 static void sync_finish(const char *why)
 {
@@ -270,6 +400,15 @@ static void sync_finish(const char *why)
         printf("SYNC_END %s ok=%d fail=%d skip=%d\n", why, stat_ok, stat_fail, stat_skip);
         send_sysevent(SYSEV_SYNC_COMPLETE);
         last_sync_unix = time_set ? unix_now() : 0;
+        if (watch_serial && !strcmp(why, "done")) {
+            watch_t w = { 0 };
+            if (!watches_get(watch_serial, &w)) { w.serial = watch_serial; w.tz_min = (int32_t)tz_offset / 60; }
+            if (watch_product) w.product = watch_product;
+            if (time_set) w.last_sync = last_sync_unix;
+            watches_put(&w);
+            if (cfg_health) live_start(); else send_state(&w);     /* live_finish sends the state too */
+            if (cfg_health) prune_monitor();
+        }
         auto_sync_at = now_ms() + (resync_pending ? 1000 : AUTO_SYNC_PERIOD_MS);
         resync_pending = false;
     }
@@ -287,10 +426,11 @@ static void file_done(bool ok)
     if (cur.f) { fclose(cur.f); cur.f = NULL; }
     if (!cur.is_dir) {
         char path[64]; snprintf(path, sizeof path, "/spiffs/%s", cur.name);
-        if (!ok) { unlink(path); stat_fail++; printf("FILE_FAIL %s\n", cur.name); }
+        if (!ok) { unlink(path); stat_fail++; if (cur.e.sub == 32) monitor_gap = true; printf("FILE_FAIL %s\n", cur.name); }
         else {
             stat_ok++; printf("FILE_OK %s size=%lu crc=%04x\n", cur.name, (unsigned long)cur.size, cur.crc);
             if (cfg_auto_dump) dump_file(cur.name);
+            on_new_file(cur.name, &cur.e);
             if (cfg_archive) {
                 uint8_t b[16]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_SET_FILE_FLAG);
                 gfdi_put16(&m, cur.e.idx); gfdi_put8(&m, 0x10);
@@ -307,9 +447,6 @@ static void download_next(void)
     while (q_head != q_tail) {
         entry_t e = queue_[q_head++ % 128];
         char name[40]; entry_name(&e, name, sizeof name);
-        char path[64]; snprintf(path, sizeof path, "/spiffs/%s", name);
-        struct stat st;
-        if (stat(path, &st) == 0 && (uint32_t)st.st_size == e.size) { stat_skip++; printf("SKIP_HAVE %s\n", name); continue; }
         memset(&cur, 0, sizeof cur);
         cur.active = true; cur.e = e; cur.is_dir = false; strlcpy(cur.name, name, sizeof cur.name); cur.last_ms = now_ms();
         printf("DOWNLOAD idx=%u %s size=%lu\n", e.idx, name, (unsigned long)e.size);
@@ -322,24 +459,36 @@ static void download_next(void)
 static void start_sync(void)
 {
     if (sync_running || !init_done) { printf("sync: %s\n", sync_running ? "already running" : "not initialised"); return; }
-    sync_running = true; q_head = q_tail = 0; stat_ok = stat_fail = stat_skip = 0;
+    sync_running = true; monitor_gap = false; q_head = q_tail = 0; stat_ok = stat_fail = stat_skip = 0;
     memset(&cur, 0, sizeof cur);
     cur.active = true; cur.is_dir = true; cur.last_ms = now_ms(); strcpy(cur.name, "DIRECTORY");
     printf("SYNC_START\n");
     request_download(0);
 }
 
+/* activities first, then by age, so that monitoring files are taken in as they were written */
+static int by_age(const void *a, const void *b)
+{
+    const entry_t *x = a, *y = b;
+    if ((x->sub == 4) != (y->sub == 4)) return x->sub == 4 ? -1 : 1;
+    return x->ts < y->ts ? -1 : x->ts > y->ts;
+}
 static void parse_directory(const uint8_t *d, size_t n)
 {
+    watch_t me = { 0 }; watches_get(watch_serial, &me);
     printf("DIRECTORY %u bytes, %u entries\n", (unsigned)n, (unsigned)(n / 16));
     for (size_t i = 0; i + 16 <= n; i += 16) {
         entry_t e = { .idx = rd16(d + i), .dtype = d[i + 2], .sub = d[i + 3], .size = rd32(d + i + 8), .ts = rd32(d + i + 12) };
         uint16_t number = rd16(d + i + 4); uint8_t sflags = d[i + 6], fflags = d[i + 7];
         bool w = wanted(e.dtype, e.sub);
+        if (w && e.sub == 32 && e.ts <= me.mon_seen) w = false;
         printf("DIRENT idx=%u type=%u/%u num=%u sflags=0x%02x fflags=0x%02x size=%lu ts=%lu%s\n", e.idx, e.dtype, e.sub, number, sflags, fflags,
                (unsigned long)e.size, (unsigned long)e.ts, w ? " *" : "");
+        if (w && have_file(&e)) { stat_skip++; w = false; }
         if (w && q_tail - q_head < 128) queue_[q_tail++ % 128] = e;
+        else if (w) monitor_gap = resync_pending = true;       /* the rest in another run */
     }
+    qsort(queue_, q_tail, sizeof *queue_, by_age);              /* q_head is 0 here */
 }
 
 static void on_download_response(const uint8_t *p, size_t n)
@@ -532,6 +681,8 @@ static void on_frame(const uint8_t *frame, size_t len, void *ctx)
     case GFDI_DEVICE_INFORMATION: {
         uint16_t proto = n >= 2 ? rd16(p) : 0;
         printf("DEVINFO proto=%u product=%u sw=%u maxpkt=%u\n", proto, n >= 4 ? rd16(p + 2) : 0, n >= 10 ? rd16(p + 8) : 0, n >= 12 ? rd16(p + 10) : 0);
+        watch_serial = n >= 8 ? rd32(p + 4) : 0; watch_product = n >= 4 ? rd16(p + 2) : 0;
+        printf("DEVINFO unit=%lu\n", (unsigned long)watch_serial);
         notify_set_max_packet(n >= 12 ? rd16(p + 10) : 0);
         /* then three length-prefixed strings: Bluetooth name, device name, model */
         static const char *const what[] = {"btname", "name", "model"};
@@ -600,6 +751,7 @@ static void on_ml_packet(const uint8_t *d, size_t n)
             uint16_t svc = rd16(d + 10); uint8_t st = d[12], h = d[13], rel = n > 14 ? d[14] : 0;
             printf("ML register resp svc=%u status=%u handle=%u reliable=%u\n", svc, st, h, rel);
             if (svc == SVC_GFDI && st == 0) { gfdi_handle = h; gfdi_decoder_reset(&decoder); printf("GFDI_READY\n"); }
+            if (svc == SVC_LIVE_HR || svc == SVC_LIVE_STEPS) live_registered(svc, st, h);
             break;
         }
         case 6: /* CLOSE_ALL_RESP */
@@ -612,12 +764,14 @@ static void on_ml_packet(const uint8_t *d, size_t n)
         return;
     }
     if (d[0] == gfdi_handle) gfdi_decoder_feed(&decoder, d + 1, n - 1);
-    else printf("ML data for unknown handle 0x%02x (%u bytes)\n", d[0], (unsigned)n);
+    else if (!live_data(d, n)) printf("ML data for unknown handle 0x%02x (%u bytes)\n", d[0], (unsigned)n);
 }
 
 static void reset_link_state(void)
 {
     notify_link_down();
+    live_finish();
+    watch_serial = 0;
     gfdi_handle = -1; init_done = false; auto_sync_at = 0; resync_pending = false;
     if (pbtx.active) { free(pbtx.it.buf); pbtx.active = false; }
     while (pbq_n > 0) free(pbq[--pbq_n].buf);
@@ -649,6 +803,7 @@ static void handle_cmd(char *line)
     else if (!strncmp(line, "archive ", 8)) { cfg_archive = atoi(line + 8); cfg_save("archive", cfg_archive); printf("archive=%d\n", cfg_archive); }
     else if (!strncmp(line, "alltypes ", 9)) { cfg_all_types = atoi(line + 9); cfg_save("alltypes", cfg_all_types); printf("alltypes=%d\n", cfg_all_types); }
     else if (!strncmp(line, "autodump ", 9)) { cfg_auto_dump = atoi(line + 9); cfg_save("autodump", cfg_auto_dump); printf("autodump=%d\n", cfg_auto_dump); }
+    else if (!strncmp(line, "health ", 7)) { cfg_health = atoi(line + 7); cfg_save("health", cfg_health); printf("health=%d\n", cfg_health); }
     else if (!strncmp(line, "legacy ", 7)) { cfg_legacy = atoi(line + 7); notify_set_legacy(cfg_legacy); cfg_save("legacy", cfg_legacy); printf("legacy=%d\n", cfg_legacy); }
     else if (!strncmp(line, "notify ", 7)) {        /* a try from the console; the answer is printed */
         notify_t n = { .id = 1, .body = "Have you done this?", .yes = "Done", .no = "Not yet" };
@@ -662,6 +817,7 @@ static void handle_cmd(char *line)
 static void gfdi_task(void *arg)
 {
     static ev_t ev;
+    learn_stored();
     gfdi_decoder_init(&decoder, dec_buf, dec_tmp, sizeof dec_buf, on_frame, NULL);
     for (;;) {
         if (xQueueReceive(evq, &ev, pdMS_TO_TICKS(500)) != pdTRUE) {
@@ -669,6 +825,8 @@ static void gfdi_task(void *arg)
             if (pbtx.active && now_ms() - pbtx.last_ms > 10000) pbtx_done("timeout");
             if (auto_sync_at && init_done && !sync_running && now_ms() >= auto_sync_at) { auto_sync_at = 0; printf("AUTO_SYNC\n"); start_sync(); }
             if (cur.active && now_ms() - cur.last_ms > 30000) { printf("SYNC_TIMEOUT %s\n", cur.name); if (cur.is_dir) sync_finish("timeout"); else file_done(false); }
+            if (live.active && now_ms() > live.until) live_finish();
+            if (!sync_running && !live.active) hook_tick();
             continue;
         }
         switch (ev.kind) {
@@ -890,7 +1048,7 @@ void app_get_status(app_status_t *s)
     s->stat_ok = stat_ok; s->stat_fail = stat_fail; s->stat_skip = stat_skip;
     if (cur.active) { strlcpy(s->cur_file, cur.name, sizeof s->cur_file); s->cur_off = cur.off; s->cur_size = cur.size; }
     s->last_sync_unix = last_sync_unix;
-    s->cfg_archive = cfg_archive; s->cfg_all_types = cfg_all_types; s->cfg_auto_dump = cfg_auto_dump; s->cfg_auto_update = cfg_auto_update;
+    s->cfg_archive = cfg_archive; s->cfg_all_types = cfg_all_types; s->cfg_auto_dump = cfg_auto_dump; s->cfg_auto_update = cfg_auto_update; s->cfg_health = cfg_health;
     strlcpy(s->target, target_str, sizeof s->target);
     s->time_set = time_set; s->unix_now = time_set ? unix_now() : 0; s->tz_offset = tz_offset;
 }
@@ -908,6 +1066,7 @@ void app_set_config(const char *key, bool v)
     if (!strcmp(key, "archive")) cfg_archive = v;
     else if (!strcmp(key, "alltypes")) cfg_all_types = v;
     else if (!strcmp(key, "autodump")) cfg_auto_dump = v;
+    else if (!strcmp(key, "health")) cfg_health = v;
     else if (!strcmp(key, "legacy")) { cfg_legacy = v; notify_set_legacy(v); }
     else if (!strcmp(key, "autoupdate")) cfg_auto_update = v;
     else return;
@@ -957,6 +1116,8 @@ void app_main(void)
     notify_set_legacy(cfg_legacy);
     pbhttp_load();
     storage_init();
+    watches_load();
+    hook_init();
     ESP_ERROR_CHECK(nimble_port_init());
     ble_att_set_preferred_mtu(512);
     ble_hs_cfg.sync_cb = on_sync;
