@@ -339,7 +339,7 @@ static esp_err_t h_notify_get(httpd_req_t *r)
     app_status_t s; app_get_status(&s);
     cJSON *j = cJSON_CreateObject(); uint32_t id; char answer[12];
     cJSON_AddBoolToObject(j, "connected", s.init_done); cJSON_AddBoolToObject(j, "ready", s.init_done && s.notify_ready);
-    cJSON_AddStringToObject(j, "buttons", s.notify_style);
+    cJSON_AddStringToObject(j, "buttons", s.notify_style); cJSON_AddBoolToObject(j, "can_alert", s.can_alert);
     if (app_notify_answer(&id, answer)) {
         cJSON *a = cJSON_AddObjectToObject(j, "answer");
         cJSON_AddNumberToObject(a, "id", id); cJSON_AddStringToObject(a, "answer", answer);
@@ -353,6 +353,7 @@ static esp_err_t h_notify(httpd_req_t *r)
     notify_t n = { .id = (uint32_t)jnum(j, "id", 0) };
     strlcpy(n.title, jstr(j, "title"), sizeof n.title); strlcpy(n.body, jstr(j, "body"), sizeof n.body);
     strlcpy(n.yes, jstr(j, "yes"), sizeof n.yes); strlcpy(n.no, jstr(j, "no"), sizeof n.no);
+    n.alert = jbool(j, "alert");
     bool fits = strlen(jstr(j, "reply")) < sizeof n.reply;
     strlcpy(n.reply, jstr(j, "reply"), sizeof n.reply); cJSON_Delete(j);
     if (!n.title[0]) return send_ok(r, false, "title required");

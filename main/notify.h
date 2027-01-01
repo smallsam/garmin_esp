@@ -20,6 +20,7 @@ typedef struct {
     char yes[16], no[16];   /* labels of the buttons; empty for none */
     char reply[200];        /* where the answer goes */
     char when[16];          /* 20261231T094500, local time */
+    bool alert;             /* ring the watch as well; main.c does that */
 } notify_t;
 
 typedef void (*notify_send_fn)(const uint8_t *frame, size_t n);
