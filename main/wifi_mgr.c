@@ -28,6 +28,7 @@ static esp_timer_handle_t ap_off_timer, retry_timer;
 static bool ap_forced;
 static bool dns_running;
 static int ignore_disc;
+static esp_timer_handle_t roam_soon; static bool moving;     /* a look around a minute after joining, unless that was a move already */
 /* Of several access points with the same name, by default the first one found is taken, however far away it is. */
 #define STRONGEST { .sta = { .scan_method = WIFI_ALL_CHANNEL_SCAN, .sort_method = WIFI_CONNECT_AP_BY_SIGNAL } }
 
@@ -151,6 +152,8 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         snprintf(info.ip, sizeof info.ip, IPSTR, IP2STR(&e->ip_info.ip));
         info.sta = WIFI_ST_CONNECTED; fail_count = 0;
         if (pend_save) { nv_save(pend_ssid, pend_pass); info.saved = true; pend_save = false; strlcpy(info.ssid, pend_ssid, sizeof info.ssid); }
+        if (!moving) { esp_timer_stop(roam_soon); esp_timer_start_once(roam_soon, 60 * 1000000LL); }
+        moving = false;
         printf("WIFI_GOT_IP %s ssid=%s\n", info.ip, info.ssid);
         if (!esp_sntp_enabled()) { esp_sntp_setoperatingmode(SNTP_OPMODE_POLL); esp_sntp_setservername(0, "pool.ntp.org"); sntp_set_time_sync_notification_cb(sntp_cb); esp_sntp_init(); }
         if (info.ap_active && !ap_forced) esp_timer_start_once(ap_off_timer, 45 * 1000000LL);   /* grace so the phone can read the result */
@@ -182,9 +185,9 @@ void wifi_mgr_start(void)
     if (info.saved) { strlcpy((char *)sc.sta.ssid, s, 32); strlcpy((char *)sc.sta.password, p, 64); strlcpy(info.ssid, s, sizeof info.ssid); }
     esp_wifi_set_mode(WIFI_MODE_STA);
     esp_wifi_set_config(WIFI_IF_STA, &sc);
-    ESP_ERROR_CHECK(esp_wifi_start());
-    esp_timer_handle_t rt; esp_timer_create_args_t a3 = { .callback = roam_cb, .name = "roam" }; esp_timer_create(&a3, &rt);
+    esp_timer_handle_t rt; esp_timer_create_args_t a3 = { .callback = roam_cb, .name = "roam" }; esp_timer_create(&a3, &rt); esp_timer_create(&a3, &roam_soon);
     esp_timer_start_periodic(rt, ROAM_TICK_S * 1000000LL);
+    ESP_ERROR_CHECK(esp_wifi_start());
     if (!info.saved) ap_start();            /* nothing saved: go straight to the provisioning portal */
     printf("WIFI_START saved=%d ssid=%s\n", info.saved, s);
 }
@@ -229,7 +232,7 @@ static void roam_to_best(int here, int best)
     if (best < here + ROAM_GAIN || !pbhttp_net_lock(60000)) return;      /* not in the middle of an upload or update */
     if (info.sta == WIFI_ST_CONNECTED && !pend_save) {
         printf("WIFI_ROAM moving\n");
-        info.sta = WIFI_ST_CONNECTING; fail_count = 0;
+        info.sta = WIFI_ST_CONNECTING; fail_count = 0; moving = true;
         if (esp_wifi_disconnect() == ESP_OK) ignore_disc++;
         esp_wifi_connect();                                             /* takes the strongest */
     }

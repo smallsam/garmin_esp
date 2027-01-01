@@ -159,7 +159,7 @@ These need the watch's monitoring files, which are fetched unless **Settings →
 
 ### Storage and failed uploads
 
-- When the storage is 80% full, the oldest monitoring and sleep files are deleted until it is at 70%, but only those that the webhook for FIT files has received. Files it has not are sent first. Activities are never deleted. Without a webhook nothing is deleted, so the storage fills up in the end.
+- When the storage is 80% full, the oldest files are deleted until it is at 70%, activities as well as the others, but only those that the webhook for FIT files has received. Files it has not are sent first. Without a webhook nothing is deleted, so the storage fills up in the end.
 - What was uploaded is remembered, and not fetched from the watch again after it is deleted here.
 - When uploads have failed for 3 hours, every paired watch gets a notification, once a day between 8:00 and 21:00, until they work again. Only one watch is connected at a time, so the device goes to the others for up to 5 minutes each. A watch that is out of reach is tried again after 6 hours.
 

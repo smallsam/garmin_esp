@@ -326,8 +326,7 @@ static void on_new_file(const char *name, const entry_t *e)
     if (ok && e->sub == 32 && (found.hr || (found.steps && (w.walk != walk || w.run != run || w.day != day)))) hook_history(id.serial, name);
 }
 
-/* When the storage gets full, the oldest monitoring and sleep files go, but only what a webhook has received. Activities
- * stay. What was never sent, or before this was recorded, is sent first and can go the next time. */
+/* When the storage gets full, the oldest files of any kind go, but only what a webhook has received. What was never sent, or before this was recorded, is sent first and can go the next time. */
 #define ROOM_FROM 80                    /* percent used */
 #define ROOM_TO   70
 static void make_room(void)
@@ -337,7 +336,7 @@ static void make_room(void)
     for (int i = 0; i < 300 && used > total / 100 * ROOM_TO; i++) {
         DIR *d = opendir("/spiffs"); struct dirent *e; char name[40] = "";
         while (d && (e = readdir(d)))           /* the next one by time; the letter is left out of that */
-            if ((!strncmp(e->d_name, "m_", 2) || !strncmp(e->d_name, "s_", 2)) && strlen(e->d_name) < sizeof name && strncmp(e->d_name + 2, last, 13) > 0 && (!name[0] || strncmp(e->d_name + 2, name + 2, 13) < 0)) strlcpy(name, e->d_name, sizeof name);
+            if (e->d_name[0] && e->d_name[1] == '_' && strlen(e->d_name) < sizeof name && strncmp(e->d_name + 2, last, 13) > 0 && (!name[0] || strncmp(e->d_name + 2, name + 2, 13) < 0)) strlcpy(name, e->d_name, sizeof name);
         if (d) closedir(d);
         if (!name[0]) break;
         strlcpy(last, name + 2, 14);            /* "45974fd2_008f": the index tells the two kinds of one time apart */
