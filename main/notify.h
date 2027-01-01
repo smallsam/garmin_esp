@@ -28,9 +28,14 @@ typedef void (*notify_send_fn)(const uint8_t *frame, size_t n);
 typedef void (*notify_answer_fn)(const notify_t *n, const char *answer);   /* yes | no | dismissed */
 
 void notify_init(notify_send_fn send, notify_answer_fn answer);
-void notify_set_watch(uint32_t serial);      /* who is connected, before it subscribes */
+/* Several watches can be connected, each on a link of its own. All functions below are about the link selected last. */
+#define NOTIFY_LINKS 3
+void notify_select(int link);
+void notify_set_watch(uint32_t serial);      /* who is on it, before it subscribes */
 void notify_link_down(void);                 /* the watch is gone; what is open is sent again when it is back */
 bool notify_enabled(void);                   /* the watch asked for notifications */
+bool notify_enabled_on(int link);            /* these two without selecting, for other tasks */
+const char *notify_style_on(int link);
 void notify_set_legacy(bool on);             /* accept/decline from the start, without waiting for the watch to show it */
 void notify_set_max_packet(uint16_t n);      /* as the watch says in its device information; 0 if unknown */
 const char *notify_style(void);              /* unknown | named | accept, for the status page */

@@ -41,10 +41,9 @@
 void ble_store_config_init(void);
 
 /* ---------------------------------------------------------------- config */
-static ble_addr_t target;            /* watch to bond with; set from the web UI / NVS */
+static ble_addr_t target;            /* a watch to pair with; once it is paired, its bond is what counts */
 static bool have_target;
 static char target_str[18] = "";
-static bool need_pin;
 static uint32_t last_sync_unix;
 typedef struct { ble_addr_t a; char name[24]; int8_t rssi; int64_t seen_ms; bool garmin; } near_t;
 static near_t near_[8];
@@ -70,8 +69,6 @@ static bool cfg_health = true;       /* pull monitoring files for steps and hear
 static bool cfg_all_types = false;   /* also pull sleep and the like; monitoring files go by cfg_health alone */
 #define AUTO_SYNC_PERIOD_MS (10 * 60 * 1000)
 #define RETRY_SYNC_MS (60 * 1000)     /* after a sync that failed */
-static int64_t auto_sync_at;         /* ms timestamp; 0 = none scheduled */
-static bool resync_pending;
 
 static void cfg_load(void)
 {
@@ -118,14 +115,52 @@ static void cfg_save(const char *key, bool val)
 
 /* ---------------------------------------------------------------- state */
 static uint8_t own_addr_type;
-static uint16_t conn_h = BLE_HS_CONN_HANDLE_NONE;
-static uint16_t mtu = 23;
-static uint16_t h_rx, h_tx;           /* ML notify / write value handles */
-static int gfdi_handle = -1;
-static bool init_done;
+
+/* Every watch that is paired has a link of its own while it is connected. The GFDI task does everything that is about the
+ * protocol; while it does, L is the link it is about. Other tasks must not use L, only look at links[]. */
+#define LINKS NOTIFY_LINKS              /* = CONFIG_BT_NIMBLE_MAX_CONNECTIONS and _MAX_BONDS */
+#define MAX_SVC 24
+#define ML_PAIRS 5                      /* Multi-Link characteristics: notify 0x2810..0x2814, write = notify + 0x10 */
+#define DEC_SIZE 2048
+typedef struct { uint16_t req; uint8_t *buf; uint32_t total; } pbtx_item_t;
+typedef struct {
+    volatile bool used;                 /* from the connection until the GFDI task has cleaned up after it */
+    uint16_t conn, mtu;
+    uint8_t addr[6];
+    int64_t since_ms;
+    uint16_t rx, tx;                    /* ML notify / write value handles */
+    bool need_pin;
+    /* finding those: NimBLE host task only */
+    struct { uint16_t s, e; } svcs[MAX_SVC];
+    int nsvc, cur_svc;
+    uint16_t ml_rx[ML_PAIRS], ml_tx[ML_PAIRS];      /* value handles by pair; 0 = not present */
+    /* the protocol: GFDI task only */
+    int gfdi_handle;
+    volatile bool init_done;
+    gfdi_decoder_t decoder; uint8_t *dec_buf;
+    uint32_t serial;                    /* unit id, 0 until the watch has introduced itself */
+    uint16_t product;
+    int64_t sync_at;                    /* ms; when it is synced next, 0 = not planned */
+    bool sync_again;                    /* there was news during the sync */
+    uint32_t finished;                  /* size of the transfer that was completed last: its last chunk may come again */
+    struct { bool active; int64_t until; int h_hr, h_steps; int64_t steps; uint8_t hr; } live;
+    struct { bool active; uint16_t req; uint32_t total, got; uint8_t *buf; } pbrx;
+    struct { bool active; pbtx_item_t it; uint32_t off; int64_t last_ms; } pbtx;
+    pbtx_item_t pbq[4]; int pbq_n;
+    int64_t ring_until;                 /* ms; 0 = not ringing */
+    bool can_ring;
+} link_t;
+static link_t links[LINKS], *L = links;
+static link_t *syncing;                 /* the one a sync is running on; there is only one at a time */
+static void select_link(link_t *l) { L = l; notify_select(l - links); }
+/* for (each connected watch), selected; GFDI task only */
+#define EACH_LINK for (link_t *l_ = links; l_ < links + LINKS; l_++) if (!l_->used) { } else if (select_link(l_), 0) { } else
+/* the watches to connect to whenever they are near: all that are paired, and the one that is to be */
+static ble_addr_t known[LINKS + 1];
+static volatile int nknown;
 
 typedef enum { EV_NOTIFY, EV_LINK_UP, EV_DISC, EV_CMD, EV_PBTX, EV_TELL, EV_UNTELL } ev_kind_t;
-typedef struct { uint8_t kind; uint16_t len; uint8_t d[512]; } ev_t;
+typedef struct { uint8_t kind, link; uint16_t len; uint8_t d[512]; } ev_t;
 static QueueHandle_t evq;
 
 static int64_t time_base_us;
@@ -135,8 +170,9 @@ static bool time_set;
 /* ---------------------------------------------------------------- BLE write */
 static void ml_write(const uint8_t *data, size_t n)
 {
+    if (L->conn == BLE_HS_CONN_HANDLE_NONE) return;
     for (int tries = 0; tries < 200; tries++) {
-        int rc = ble_gattc_write_no_rsp_flat(conn_h, h_tx, data, n);
+        int rc = ble_gattc_write_no_rsp_flat(L->conn, L->tx, data, n);
         if (rc == 0) return;
         if (rc == BLE_HS_ENOMEM || rc == BLE_HS_EBUSY) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
         printf("ml_write rc=%d\n", rc);
@@ -156,13 +192,13 @@ static void send_ml_ctl(uint8_t type, uint16_t svc, int arg, bool has_arg)
 static void send_gfdi(const uint8_t *frame, size_t n)
 {
     static uint8_t enc[1400];
-    if (gfdi_handle < 0 || n > 600) return;
+    if (L->gfdi_handle < 0 || n > 600) return;
     size_t en = gfdi_cobs_encode(frame, n, enc);
-    size_t chunk = mtu - 3 - 1;
+    size_t chunk = L->mtu - 3 - 1;
     for (size_t off = 0; off < en; off += chunk) {
         uint8_t pkt[520];
         size_t c = en - off < chunk ? en - off : chunk;
-        pkt[0] = gfdi_handle;
+        pkt[0] = L->gfdi_handle;
         memcpy(pkt + 1, enc + off, c);
         ml_write(pkt, c + 1);
     }
@@ -265,9 +301,6 @@ static struct {
 } cur;
 static bool sync_running;
 static int stat_ok, stat_fail, stat_skip;
-static uint16_t watch_product;
-static uint32_t state_at, state_of;     /* how recent the state was that the webhook got last, and of which watch */
-static uint32_t watch_serial;   /* unit id of the connected watch, 0 until it has introduced itself */
 
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 
@@ -286,8 +319,8 @@ static void entry_name(const entry_t *e, char *out, size_t n)
     /* two watches can use the same time and index: leave the other one's file alone */
     char path[64]; snprintf(path, sizeof path, "/spiffs/%s", out);
     fit_id_t id;
-    if (watch_serial && fit_read_id(path, &id) && id.serial != watch_serial)
-        snprintf(out, n, "%c_%08lx_%04x_%08lx.fit", t, (unsigned long)e->ts, e->idx, (unsigned long)watch_serial);
+    if (L->serial && fit_read_id(path, &id) && id.serial != L->serial)
+        snprintf(out, n, "%c_%08lx_%04x_%08lx.fit", t, (unsigned long)e->ts, e->idx, (unsigned long)L->serial);
 }
 
 static long stored_size(const entry_t *e)       /* -1: not here */
@@ -375,47 +408,48 @@ static void learn_stored(void)
 
 /* After each sync the watch is asked for today's steps and the heart rate of this moment: monitoring files lag behind, and
  * some days there are none. The two services are closed again at once, as the watch would go on measuring. */
-static struct { bool active; int64_t until; int h_hr, h_steps; int64_t steps; uint8_t hr; } live;
 
 static void send_state(const watch_t *w)
 {
+    static struct { uint32_t serial, at; } sent[WATCHES_MAX];       /* how recent the state was that the webhook got last */
     uint32_t at = w->steps_at > w->hr_at ? w->steps_at : w->hr_at;
-    if (at != state_at || w->serial != state_of) hook_state(w->serial);
-    state_at = at; state_of = w->serial;
+    int i = 0; while (i < WATCHES_MAX - 1 && sent[i].serial && sent[i].serial != w->serial) i++;
+    if (at != sent[i].at || w->serial != sent[i].serial) hook_state(w->serial);
+    sent[i].serial = w->serial; sent[i].at = at;
 }
 static void live_start(void)
 {
-    if (live.active) return;
-    memset(&live, 0, sizeof live); live.active = true; live.steps = -1; live.until = now_ms() + LIVE_MS;
+    if (L->live.active) return;
+    memset(&L->live, 0, sizeof L->live); L->live.active = true; L->live.steps = -1; L->live.until = now_ms() + LIVE_MS;
     send_ml_ctl(0, SVC_LIVE_STEPS, 0, true); send_ml_ctl(0, SVC_LIVE_HR, 0, true);
 }
 static void live_finish(void)
 {
-    if (!live.active) return;
-    live.active = false;
-    printf("LIVE steps=%ld hr=%u\n", (long)live.steps, live.hr);
-    if (conn_h != BLE_HS_CONN_HANDLE_NONE) {
-        if (live.h_steps) send_ml_ctl(2, SVC_LIVE_STEPS, live.h_steps, true);
-        if (live.h_hr) send_ml_ctl(2, SVC_LIVE_HR, live.h_hr, true);
+    if (!L->live.active) return;
+    L->live.active = false;
+    printf("LIVE steps=%ld hr=%u\n", (long)L->live.steps, L->live.hr);
+    if (L->conn != BLE_HS_CONN_HANDLE_NONE) {
+        if (L->live.h_steps) send_ml_ctl(2, SVC_LIVE_STEPS, L->live.h_steps, true);
+        if (L->live.h_hr) send_ml_ctl(2, SVC_LIVE_HR, L->live.h_hr, true);
     }
     watch_t w;
-    if (!watches_get(watch_serial, &w)) return;
-    if (time_set && (live.steps >= 0 || live.hr)) { w.tz_min = (int32_t)tz_offset / 60; health_live(&w, unix_now(), live.steps, live.hr); watches_put(&w); }
+    if (!watches_get(L->serial, &w)) return;
+    if (time_set && (L->live.steps >= 0 || L->live.hr)) { w.tz_min = (int32_t)tz_offset / 60; health_live(&w, unix_now(), L->live.steps, L->live.hr); watches_put(&w); }
     send_state(&w);
 }
 static void live_registered(uint16_t svc, uint8_t status, uint8_t h)
 {
     if (status) return;
-    if (!live.active) { send_ml_ctl(2, svc, h, true); return; }     /* too late */
-    if (svc == SVC_LIVE_STEPS) live.h_steps = h; else live.h_hr = h;
+    if (!L->live.active) { send_ml_ctl(2, svc, h, true); return; }     /* too late */
+    if (svc == SVC_LIVE_STEPS) L->live.h_steps = h; else L->live.h_hr = h;
 }
 static bool live_data(const uint8_t *d, size_t n)
 {
-    if (!live.active || !d[0]) return false;
-    if (d[0] == live.h_steps) { if (n >= 5) live.steps = rd32(d + 1); }
-    else if (d[0] == live.h_hr) { if (n >= 3 && d[2] && d[2] != 0xff) live.hr = d[2]; }
+    if (!L->live.active || !d[0]) return false;
+    if (d[0] == L->live.h_steps) { if (n >= 5) L->live.steps = rd32(d + 1); }
+    else if (d[0] == L->live.h_hr) { if (n >= 3 && d[2] && d[2] != 0xff) L->live.hr = d[2]; }
     else return false;
-    if (live.steps >= 0 && live.hr) live_finish();
+    if (L->live.steps >= 0 && L->live.hr) live_finish();
     return true;
 }
 
@@ -424,27 +458,26 @@ static void sync_finish(const char *why)
     if (cur.f) { fclose(cur.f); cur.f = NULL; }
     free(cur.dir); cur.dir = NULL; cur.active = false;
     if (sync_running) {
-        sync_running = false;
+        sync_running = false; syncing = NULL;
         bool done = !strcmp(why, "done");
-        printf("SYNC_END %s ok=%d fail=%d skip=%d\n", why, stat_ok, stat_fail, stat_skip);
+        printf("SYNC_END %s ok=%d fail=%d skip=%d watch=%lu\n", why, stat_ok, stat_fail, stat_skip, (unsigned long)L->serial);
         send_sysevent(SYSEV_SYNC_COMPLETE);
         if (done) last_sync_unix = time_set ? unix_now() : 0;
-        if (watch_serial && done) {
+        if (L->serial && done) {
             watch_t w = { 0 };
-            if (!watches_get(watch_serial, &w)) { w.serial = watch_serial; w.tz_min = (int32_t)tz_offset / 60; }
-            if (watch_product) w.product = watch_product;
+            if (!watches_get(L->serial, &w)) { w.serial = L->serial; w.tz_min = (int32_t)tz_offset / 60; }
+            if (L->product) w.product = L->product;
             if (time_set) w.last_sync = last_sync_unix;
             watches_put(&w);
             if (cfg_health) live_start(); else send_state(&w);     /* live_finish sends the state too */
             make_room(0);
         }
-        auto_sync_at = now_ms() + (resync_pending ? 1000 : done ? AUTO_SYNC_PERIOD_MS : RETRY_SYNC_MS);
-        resync_pending = false;
+        L->sync_at = now_ms() + (L->sync_again ? 1000 : done ? AUTO_SYNC_PERIOD_MS : RETRY_SYNC_MS);
+        L->sync_again = false;
     }
 }
 
 enum { TR_OK, TR_RESEND, TR_ABORT, TR_CRC, TR_OFFSET };     /* our answer to a chunk */
-static uint32_t finished;               /* size of the transfer that was completed last: its last chunk may come again */
 static void transfer_ack(uint8_t status, uint32_t off)
 {
     uint8_t b[24]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_RESPONSE);
@@ -500,11 +533,13 @@ static void download_next(void)
 
 static void start_sync(void)
 {
-    if (sync_running || !init_done) { printf("sync: %s\n", sync_running ? "already running" : "not initialised"); return; }
-    sync_running = true; q_head = q_tail = 0; stat_ok = stat_fail = stat_skip = 0;
+    if (!L->init_done || syncing == L) { printf("sync: %s\n", L->init_done ? "already running" : "not initialised"); return; }
+    if (sync_running) { L->sync_at = now_ms() + 2000; return; }         /* after the other watch */
+    if (ble_gap_disc_active()) ble_gap_disc_cancel();                   /* leaves the radio to the transfer */
+    sync_running = true; syncing = L; L->sync_at = 0; q_head = q_tail = 0; stat_ok = stat_fail = stat_skip = 0;
     memset(&cur, 0, sizeof cur);
     cur.active = true; cur.is_dir = true; cur.last_ms = now_ms(); strcpy(cur.name, "DIRECTORY");
-    printf("SYNC_START\n");
+    printf("SYNC_START watch=%lu\n", (unsigned long)L->serial);
     request_download(0);
 }
 
@@ -523,14 +558,14 @@ static void parse_directory(const uint8_t *d, size_t n)
         uint16_t number = rd16(d + i + 4); uint8_t sflags = d[i + 6], fflags = d[i + 7];
         bool w = wanted(e.dtype, e.sub);
         bool have = w && have_file(&e);
-        if (w && !have && stored_size(&e) < 0) { char name[40]; entry_name(&e, name, sizeof name); have = sent_has(watch_serial, name, e.size); }     /* deleted to make room */
+        if (w && !have && stored_size(&e) < 0) { char name[40]; entry_name(&e, name, sizeof name); have = sent_has(L->serial, name, e.size); }     /* deleted to make room */
         if (!w || have) netlog_mute(true);          /* the whole list would push everything else out of the log */
         printf("DIRENT idx=%u type=%u/%u num=%u sflags=0x%02x fflags=0x%02x size=%lu ts=%lu%s\n", e.idx, e.dtype, e.sub, number, sflags, fflags,
                (unsigned long)e.size, (unsigned long)e.ts, w ? " *" : "");
         netlog_mute(false);
         if (have) { stat_skip++; w = false; }
         if (w && q_tail - q_head < 128) queue_[q_tail++ % 128] = e;
-        else if (w) resync_pending = true;       /* the rest in another run */
+        else if (w) L->sync_again = true;       /* the rest in another run */
     }
     qsort(queue_, q_tail, sizeof *queue_, by_age);              /* q_head is 0 here */
 }
@@ -538,7 +573,7 @@ static void parse_directory(const uint8_t *d, size_t n)
 static void on_download_response(const uint8_t *p, size_t n)
 {
     /* p: status, dlstatus, size(4) */
-    if (!cur.active) return;
+    if (syncing != L || !cur.active) return;
     if (n < 2 || p[0] != ST_ACK || p[1] != 0 || n < 6) {
         printf("DOWNLOAD_REFUSED %s status=%d dl=%d\n", cur.name, n ? p[0] : -1, n > 1 ? p[1] : -1);
         /* 1 and 2 are about this file. Anything else would be the same for the next: the watch is still busy with an earlier one */
@@ -562,9 +597,9 @@ static void on_chunk(const uint8_t *p, size_t n)
 {
     if (n < 7) return;
     uint16_t crc = rd16(p + 1); uint32_t off = rd32(p + 3); const uint8_t *d = p + 7; size_t dl = n - 7;
-    if (!cur.active || !cur.got_resp) {
+    if (syncing != L || !cur.active || !cur.got_resp) {
         /* From a transfer that is over for us. The watch repeats it until it gets an answer, and refuses others until then. */
-        bool got_it = finished && off + dl == finished;
+        bool got_it = L->finished && off + dl == L->finished;
         printf("CHUNK stray off=%lu, %s\n", (unsigned long)off, got_it ? "had it" : "abort");
         transfer_ack(got_it ? TR_OK : TR_ABORT, off + (got_it ? dl : 0));
         return;
@@ -587,7 +622,7 @@ static void on_chunk(const uint8_t *p, size_t n)
     chunk_ack(status);
     if (status) { file_done(false); return; }
     if (cur.off >= cur.size) {
-        finished = cur.size;
+        L->finished = cur.size;
         if (cur.is_dir) { parse_directory(cur.dir, cur.size); free(cur.dir); cur.dir = NULL; cur.active = false; download_next(); }
         else file_done(true);
     }
@@ -612,10 +647,10 @@ static void send_device_info_reply(uint16_t incoming_proto)
 
 static void after_init(void)
 {
-    if (init_done) return;
-    init_done = true;
+    if (L->init_done) return;
+    L->init_done = true;
     printf("INIT_DONE\n");
-    auto_sync_at = now_ms() + 3000;
+    L->sync_at = now_ms() + 3000;
     uint8_t b[16]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_SUPPORTED_FILE_TYPES);
     send_gfdi(b, gfdi_msg_finish(&m));
     send_sysevent(SYSEV_SYNC_READY);
@@ -639,7 +674,6 @@ static void on_response(const uint8_t *p, size_t n)
 
 /* ---------------------------------------------------------------- protobuf transport (GFDI 5043/5044) */
 #define PB_MAX 6144
-static struct { bool active; uint16_t req; uint32_t total, got; uint8_t *buf; } pbrx;
 
 static void send_pb_status(uint16_t req, uint32_t off)
 {
@@ -656,7 +690,7 @@ static void pb_complete(uint16_t req, const uint8_t *d, size_t n)
     for (size_t i = 0; i < n && i < 480; i++) printf("%02x", d[i]);
     printf("%s\n", n > 480 ? "..." : "");
     netlog_mute(false);
-    pbhttp_handle(req, d, n);
+    pbhttp_handle(L->serial, req, d, n);
 }
 
 static void on_protobuf(const uint8_t *p, size_t n)
@@ -666,61 +700,56 @@ static void on_protobuf(const uint8_t *p, size_t n)
     const uint8_t *d = p + 14; if (clen > n - 14) clen = n - 14;
     if (off == 0 && clen == total) { send_ack(GFDI_PROTOBUF_REQUEST, ST_ACK); pb_complete(req, d, clen); return; }
     /* chunked */
-    if (off == 0) { free(pbrx.buf); pbrx.buf = total <= PB_MAX ? malloc(total) : NULL; pbrx.active = pbrx.buf != NULL; pbrx.req = req; pbrx.total = total; pbrx.got = 0; }
-    if (!pbrx.active || pbrx.req != req || off != pbrx.got || off + clen > pbrx.total) {
+    if (off == 0) { free(L->pbrx.buf); L->pbrx.buf = total <= PB_MAX ? malloc(total) : NULL; L->pbrx.active = L->pbrx.buf != NULL; L->pbrx.req = req; L->pbrx.total = total; L->pbrx.got = 0; }
+    if (!L->pbrx.active || L->pbrx.req != req || off != L->pbrx.got || off + clen > L->pbrx.total) {
         uint8_t b[24]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_RESPONSE);
         gfdi_put16(&m, GFDI_PROTOBUF_REQUEST); gfdi_put8(&m, ST_ACK); gfdi_put16(&m, req); gfdi_put32(&m, off); gfdi_put8(&m, 1); gfdi_put8(&m, 102);
         send_gfdi(b, gfdi_msg_finish(&m));
         return;
     }
-    memcpy(pbrx.buf + off, d, clen); pbrx.got += clen;
+    memcpy(L->pbrx.buf + off, d, clen); L->pbrx.got += clen;
     send_pb_status(req, off);
-    if (pbrx.got == pbrx.total) { pb_complete(req, pbrx.buf, pbrx.total); free(pbrx.buf); pbrx.buf = NULL; pbrx.active = false; }
+    if (L->pbrx.got == L->pbrx.total) { pb_complete(req, L->pbrx.buf, L->pbrx.total); free(L->pbrx.buf); L->pbrx.buf = NULL; L->pbrx.active = false; }
 }
 
 /* ---- protobuf responses to the watch: sent in 375-byte chunks, next chunk after the watch's status */
 #define PB_CHUNK 375
-typedef struct { uint16_t req; uint8_t *buf; uint32_t total; } pbtx_item_t;
-static struct { bool active; pbtx_item_t it; uint32_t off; int64_t last_ms; } pbtx;
-static pbtx_item_t pbq[4]; static int pbq_n;
 
 static void pbtx_chunk(void)
 {
-    uint32_t len = pbtx.it.total - pbtx.off; if (len > PB_CHUNK) len = PB_CHUNK;
+    uint32_t len = L->pbtx.it.total - L->pbtx.off; if (len > PB_CHUNK) len = PB_CHUNK;
     uint8_t b[PB_CHUNK + 24]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_PROTOBUF_RESPONSE);
-    gfdi_put16(&m, pbtx.it.req); gfdi_put32(&m, pbtx.off); gfdi_put32(&m, pbtx.it.total); gfdi_put32(&m, len);
-    gfdi_putbytes(&m, pbtx.it.buf + pbtx.off, len);
-    pbtx.last_ms = now_ms();
+    gfdi_put16(&m, L->pbtx.it.req); gfdi_put32(&m, L->pbtx.off); gfdi_put32(&m, L->pbtx.it.total); gfdi_put32(&m, len);
+    gfdi_putbytes(&m, L->pbtx.it.buf + L->pbtx.off, len);
+    L->pbtx.last_ms = now_ms();
     send_gfdi(b, gfdi_msg_finish(&m));
 }
 static void pbtx_start_next(void)
 {
-    if (pbtx.active || pbq_n == 0) return;
-    pbtx.it = pbq[0]; memmove(pbq, pbq + 1, (--pbq_n) * sizeof pbq[0]);
-    pbtx.active = true; pbtx.off = 0;
-    printf("PBTX start req=%u total=%lu\n", pbtx.it.req, (unsigned long)pbtx.it.total);
+    if (L->pbtx.active || L->pbq_n == 0) return;
+    L->pbtx.it = L->pbq[0]; memmove(L->pbq, L->pbq + 1, (--L->pbq_n) * sizeof L->pbq[0]);
+    L->pbtx.active = true; L->pbtx.off = 0;
+    printf("PBTX start req=%u total=%lu\n", L->pbtx.it.req, (unsigned long)L->pbtx.it.total);
     pbtx_chunk();
 }
 static void pbtx_done(const char *why)
 {
-    printf("PBTX end req=%u %s\n", pbtx.it.req, why);
-    free(pbtx.it.buf); pbtx.active = false;
+    printf("PBTX end req=%u %s\n", L->pbtx.it.req, why);
+    free(L->pbtx.it.buf); L->pbtx.active = false;
     pbtx_start_next();
 }
 static void pbtx_on_status(const uint8_t *q, size_t qn)   /* RESPONSE to 5044: status, reqId, offset, chunkStatus, code */
 {
-    if (qn < 9 || !pbtx.active) return;
+    if (qn < 9 || !L->pbtx.active) return;
     uint16_t req = rd16(q + 1); uint32_t off = rd32(q + 3);
-    if (q[0] != ST_ACK || q[7] != 0 || q[8] != 0 || req != pbtx.it.req) { printf("PBTX status problem st=%u chunk=%u code=%u\n", q[0], q[7], q[8]); if (req == pbtx.it.req) pbtx_done("aborted"); return; }
-    if (pbtx.it.total <= off + PB_CHUNK) { pbtx_done("complete"); return; }
-    pbtx.off = off + PB_CHUNK; pbtx_chunk();
+    if (q[0] != ST_ACK || q[7] != 0 || q[8] != 0 || req != L->pbtx.it.req) { printf("PBTX status problem st=%u chunk=%u code=%u\n", q[0], q[7], q[8]); if (req == L->pbtx.it.req) pbtx_done("aborted"); return; }
+    if (L->pbtx.it.total <= off + PB_CHUNK) { pbtx_done("complete"); return; }
+    L->pbtx.off = off + PB_CHUNK; pbtx_chunk();
 }
 /* "Find my watch": it vibrates and sounds until it is told to stop. A notification itself is only as loud as the watch's
  * own settings make it, and has no field to change that. */
 #define RING_MS 3000
 #define CAP_FIND_MY_WATCH 9
-static int64_t ring_until;                 /* ms; 0 = not ringing */
-static bool can_ring;
 static void send_ring(bool on)
 {
     static uint16_t req;
@@ -730,20 +759,25 @@ static void send_ring(bool on)
     uint8_t b[40]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_PROTOBUF_REQUEST);
     gfdi_put16(&m, req = (req + 1) & 0x7fff); gfdi_put32(&m, 0); gfdi_put32(&m, n); gfdi_put32(&m, n); gfdi_putbytes(&m, on ? start : stop, n);
     send_gfdi(b, gfdi_msg_finish(&m));
-    ring_until = on ? now_ms() + RING_MS : 0;
+    L->ring_until = on ? now_ms() + RING_MS : 0;
     printf("RING %s\n", on ? "start" : "stop");
 }
 
-void gfdi_send_pb_response(uint16_t req, uint8_t *buf, size_t len)
+void gfdi_send_pb_response(uint32_t watch, uint16_t req, uint8_t *buf, size_t len)
 {
     if (req >= 0xFF00) {                       /* self-test: dump instead of transmitting */
         printf("PBTEST_RESPONSE %u ", (unsigned)len);
         for (size_t i = 0; i < len; i++) printf("%02x", buf[i]);
         printf("\n"); free(buf); return;
     }
-    pbtx_item_t it = { req, buf, len };
-    ev_t e; e.kind = EV_PBTX; e.len = sizeof it; memcpy(e.d, &it, sizeof it);
-    if (xQueueSend(evq, &e, pdMS_TO_TICKS(2000)) != pdTRUE) free(buf);
+    for (int i = 0; i < LINKS; i++) {
+        if (!links[i].used || links[i].serial != watch) continue;
+        pbtx_item_t it = { req, buf, len };
+        ev_t e; e.kind = EV_PBTX; e.link = i; e.len = sizeof it; memcpy(e.d, &it, sizeof it);
+        if (xQueueSend(evq, &e, pdMS_TO_TICKS(2000)) != pdTRUE) break;
+        return;
+    }
+    free(buf);                                  /* it has gone meanwhile */
 }
 
 static void on_frame(const uint8_t *frame, size_t len, void *ctx)
@@ -757,9 +791,14 @@ static void on_frame(const uint8_t *frame, size_t len, void *ctx)
     case GFDI_DEVICE_INFORMATION: {
         uint16_t proto = n >= 2 ? rd16(p) : 0;
         printf("DEVINFO proto=%u product=%u sw=%u maxpkt=%u\n", proto, n >= 4 ? rd16(p + 2) : 0, n >= 10 ? rd16(p + 8) : 0, n >= 12 ? rd16(p + 10) : 0);
-        watch_serial = n >= 8 ? rd32(p + 4) : 0; watch_product = n >= 4 ? rd16(p + 2) : 0;
-        printf("DEVINFO unit=%lu\n", (unsigned long)watch_serial);
-        notify_set_watch(watch_serial);
+        L->serial = n >= 8 ? rd32(p + 4) : 0; L->product = n >= 4 ? rd16(p + 2) : 0;
+        printf("DEVINFO unit=%lu\n", (unsigned long)L->serial);
+        notify_set_watch(L->serial);
+        if (L->serial) {                        /* from here on it is known, with its address */
+            watch_t w = { 0 };
+            if (!watches_get(L->serial, &w)) { w.serial = L->serial; w.tz_min = (int32_t)tz_offset / 60; }
+            w.product = L->product; memcpy(w.addr, L->addr, 6); watches_put(&w);
+        }
         notify_set_max_packet(n >= 12 ? rd16(p + 10) : 0);
         /* then three length-prefixed strings: Bluetooth name, device name, model */
         static const char *const what[] = {"btname", "name", "model"};
@@ -772,7 +811,7 @@ static void on_frame(const uint8_t *frame, size_t len, void *ctx)
         printf("CONFIG from watch, %d cap bytes ", n ? p[0] : 0);
         for (size_t i = 1; i < n && i <= p[0]; i++) printf("%02x", p[i]);
         printf("\n");
-        can_ring = n > 1 + CAP_FIND_MY_WATCH / 8 && p[0] > CAP_FIND_MY_WATCH / 8 && (p[1 + CAP_FIND_MY_WATCH / 8] >> (CAP_FIND_MY_WATCH % 8) & 1);
+        L->can_ring = n > 1 + CAP_FIND_MY_WATCH / 8 && p[0] > CAP_FIND_MY_WATCH / 8 && (p[1 + CAP_FIND_MY_WATCH / 8] >> (CAP_FIND_MY_WATCH % 8) & 1);
         send_ack(type, ST_ACK);
         uint8_t b[40]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_CONFIGURATION);
         gfdi_put8(&m, sizeof CAPS); gfdi_putbytes(&m, CAPS, sizeof CAPS);
@@ -800,7 +839,7 @@ static void on_frame(const uint8_t *frame, size_t len, void *ctx)
         if (n >= 16) {
             entry_t e = { .idx = rd16(p), .dtype = p[2], .sub = p[3], .size = rd32(p + 8), .ts = rd32(p + 12) };
             printf("FILE_AVAILABLE idx=%u type=%u/%u size=%lu\n", e.idx, e.dtype, e.sub, (unsigned long)e.size);
-            if (wanted(e.dtype, e.sub)) { if (sync_running) resync_pending = true; else auto_sync_at = now_ms() + 1000; }
+            if (wanted(e.dtype, e.sub)) { if (syncing == L) L->sync_again = true; else L->sync_at = now_ms() + 1000; }
         }
         break;
     }
@@ -822,8 +861,7 @@ static void on_frame(const uint8_t *frame, size_t len, void *ctx)
     }
 }
 
-static uint8_t dec_buf[2048], dec_tmp[2048];
-static gfdi_decoder_t decoder;
+static uint8_t dec_tmp[DEC_SIZE];       /* only used within a call */
 
 static void on_ml_packet(const uint8_t *d, size_t n)
 {
@@ -835,7 +873,7 @@ static void on_ml_packet(const uint8_t *d, size_t n)
         case 1: { /* REGISTER_ML_RESP: service u16, status u8, handle u8, reliable u8 */
             uint16_t svc = rd16(d + 10); uint8_t st = d[12], h = d[13], rel = n > 14 ? d[14] : 0;
             printf("ML register resp svc=%u status=%u handle=%u reliable=%u\n", svc, st, h, rel);
-            if (svc == SVC_GFDI && st == 0) { gfdi_handle = h; gfdi_decoder_reset(&decoder); printf("GFDI_READY\n"); }
+            if (svc == SVC_GFDI && st == 0) { L->gfdi_handle = h; gfdi_decoder_reset(&L->decoder); printf("GFDI_READY\n"); }
             if (svc == SVC_LIVE_HR || svc == SVC_LIVE_STEPS) live_registered(svc, st, h);
             break;
         }
@@ -848,24 +886,29 @@ static void on_ml_packet(const uint8_t *d, size_t n)
         }
         return;
     }
-    if (d[0] == gfdi_handle) gfdi_decoder_feed(&decoder, d + 1, n - 1);
+    if (d[0] == L->gfdi_handle) gfdi_decoder_feed(&L->decoder, d + 1, n - 1);
     else if (!live_data(d, n)) printf("ML data for unknown handle 0x%02x (%u bytes)\n", d[0], (unsigned)n);
 }
 
-static void reset_link_state(void)
+static void reset_link(void)
 {
     notify_link_down();
     live_finish();
-    ring_until = 0; can_ring = false;
-    watch_serial = 0;
-    gfdi_handle = -1; init_done = false; auto_sync_at = 0; resync_pending = false;
-    if (pbtx.active) { free(pbtx.it.buf); pbtx.active = false; }
-    while (pbq_n > 0) free(pbq[--pbq_n].buf);
-    if (cur.f) { fclose(cur.f); cur.f = NULL; }
-    if (cur.active && !cur.is_dir) unlink(PART_FILE);
-    free(cur.dir); memset(&cur, 0, sizeof cur);
-    sync_running = false; q_head = q_tail = 0;
-    gfdi_decoder_reset(&decoder);
+    L->ring_until = 0; L->can_ring = false;
+    L->gfdi_handle = -1; L->init_done = false; L->sync_at = 0; L->sync_again = false; L->finished = 0;
+    if (L->pbtx.active) { free(L->pbtx.it.buf); L->pbtx.active = false; }
+    while (L->pbq_n > 0) free(L->pbq[--L->pbq_n].buf);
+    free(L->pbrx.buf); memset(&L->pbrx, 0, sizeof L->pbrx);
+    if (syncing == L) {
+        printf("SYNC_END gone ok=%d fail=%d skip=%d watch=%lu\n", stat_ok, stat_fail, stat_skip, (unsigned long)L->serial);
+        if (cur.f) fclose(cur.f);
+        if (cur.active && !cur.is_dir) unlink(PART_FILE);
+        free(cur.dir); memset(&cur, 0, sizeof cur);
+        q_head = q_tail = 0; sync_running = false; syncing = NULL;
+    }
+    L->serial = 0; L->product = 0;
+    free(L->dec_buf); L->dec_buf = NULL;
+    L->used = false;                            /* last: a new connection can have it now */
 }
 
 static void stamp(notify_t *n)
@@ -873,28 +916,33 @@ static void stamp(notify_t *n)
     time_t t = (time_t)unix_now() + (int32_t)tz_offset; struct tm tm; gmtime_r(&t, &tm);
     strftime(n->when, sizeof n->when, "%Y%m%dT%H%M%S", &tm);
 }
-static struct { uint32_t watch, id; char answer[12]; } last_answer;    /* for the web UI */
+static struct { uint32_t watch, id; char answer[12]; } answers[WATCHES_MAX];   /* the last one of each watch, for the web UI */
 static portMUX_TYPE answer_mux = portMUX_INITIALIZER_UNLOCKED;
-bool app_notify_answer(uint32_t *watch, uint32_t *id, char answer[12])
+bool app_notify_answer(uint32_t watch, uint32_t *id, char answer[12])
 {
+    bool any = false;
     portENTER_CRITICAL(&answer_mux);
-    *watch = last_answer.watch; *id = last_answer.id; memcpy(answer, last_answer.answer, 12);
+    for (int i = 0; i < WATCHES_MAX; i++) if (watch && answers[i].watch == watch) { *id = answers[i].id; memcpy(answer, answers[i].answer, 12); any = true; }
     portEXIT_CRITICAL(&answer_mux);
-    return answer[0];
+    return any;
 }
 static void on_answer(const notify_t *n, const char *answer)
 {
     portENTER_CRITICAL(&answer_mux);
-    last_answer.watch = n->watch; last_answer.id = n->id; strlcpy(last_answer.answer, answer, sizeof last_answer.answer);
+    int i = 0; while (i < WATCHES_MAX - 1 && answers[i].watch && answers[i].watch != n->watch) i++;
+    answers[i].watch = n->watch; answers[i].id = n->id; strlcpy(answers[i].answer, answer, sizeof answers[i].answer);
     portEXIT_CRITICAL(&answer_mux);
     printf("NOTIFY watch=%lu id=%lu answer=%s\n", (unsigned long)n->watch, (unsigned long)n->id, answer);
-    if (ring_until) send_ring(false);
+    if (L->ring_until) send_ring(false);
     if (n->reply[0]) pbhttp_answer(n->reply, n->watch, n->id, answer);
 }
 
 static void handle_cmd(char *line)
 {
-    if (!strcmp(line, "sync")) start_sync();
+    if (!strncmp(line, "sync", 4) && (!line[4] || line[4] == ' ')) {      /* all, or the one with this serial number */
+        uint32_t one = strtoul(line + 4, NULL, 10);
+        EACH_LINK if (L->init_done && (!one || L->serial == one)) start_sync();
+    }
     else if (!strcmp(line, "ls")) list_files();
     else if (!strncmp(line, "dump ", 5)) dump_file(line + 5);
     else if (!strncmp(line, "get ", 4)) get_chunk(line + 4);
@@ -906,12 +954,18 @@ static void handle_cmd(char *line)
     else if (!strncmp(line, "health ", 7)) { cfg_health = atoi(line + 7); cfg_save("health", cfg_health); printf("health=%d\n", cfg_health); }
     else if (!strncmp(line, "legacy ", 7)) { cfg_legacy = atoi(line + 7); notify_set_legacy(cfg_legacy); cfg_save("legacy", cfg_legacy); printf("legacy=%d\n", cfg_legacy); }
     else if (!strncmp(line, "notify ", 7)) {        /* a try from the console; the answer is printed */
-        notify_t n = { .watch = watch_serial, .id = 1, .body = "Have you done this?", .yes = "Done", .no = "Not yet" };
-        strlcpy(n.title, line + 7, sizeof n.title); stamp(&n); notify_add(&n);
-        printf("notify %s\n", notify_enabled() ? "sent" : watch_serial ? "waits: the watch did not ask for notifications" : "not sent: no watch is connected");
+        EACH_LINK if (L->init_done) {
+            notify_t n = { .watch = L->serial, .id = 1, .body = "Have you done this?", .yes = "Done", .no = "Not yet" };
+            strlcpy(n.title, line + 7, sizeof n.title); stamp(&n); notify_add(&n);
+            printf("notify watch=%lu %s\n", (unsigned long)L->serial, notify_enabled() ? "sent" : "waits: the watch did not ask for notifications");
+        }
     }
     else if (!strncmp(line, "autoupdate ", 11)) { cfg_auto_update = atoi(line + 11); cfg_save("autoupdate", cfg_auto_update); printf("autoupdate=%d\n", cfg_auto_update); }
-    else if (!strcmp(line, "status")) printf("STATUS conn=%d mtu=%u gfdi=%d init=%d sync=%d heap=%lu\n", conn_h != BLE_HS_CONN_HANDLE_NONE, mtu, gfdi_handle, init_done, sync_running, (unsigned long)esp_get_free_heap_size());
+    else if (!strcmp(line, "status")) {
+        printf("STATUS heap=%lu sync=%d watches=%d\n", (unsigned long)esp_get_free_heap_size(), sync_running, nknown);
+        for (link_t *l = links; l < links + LINKS; l++) if (l->used)
+            printf("LINK %d watch=%lu mtu=%u gfdi=%d init=%d next sync in %ds\n", (int)(l - links), (unsigned long)l->serial, l->mtu, l->gfdi_handle, l->init_done, l->sync_at ? (int)((l->sync_at - now_ms()) / 1000) : -1);
+    }
 }
 
 /* ---------------------------------------------------------------- staying up
@@ -950,245 +1004,284 @@ static void print_mem(void)
 }
 
 /* ---------------------------------------------------------------- a warning when uploads stop
- * Once a day and by day, to every watch that is paired. Only one is connected at a time, so the others are visited: the
- * target changes for a few minutes, without being saved, and back. That watch is synced too while it is there. */
+ * To every watch, once a day and by day. One that is not here gets it when it connects. */
 #define WARN_ID      4000000001u
 #define WARN_EVERY_S (24 * 3600)
-#define VISIT_MS     (5 * 60 * 1000)
-#define VISIT_AGAIN_MS (6 * 3600 * 1000LL)      /* for a watch that did not show up */
-static struct { uint8_t a[6]; uint32_t at, up; int64_t tried_ms; } warned[4];      /* at: unix, or 0 and up: uptime */
-static int64_t visit_until;             /* ms; 0 = the usual watch */
-static int64_t warn_look_ms;
-
 static uint32_t up_now(void) { return now_ms() / 1000; }
-static int warn_slot(const uint8_t *a)
-{
-    static const uint8_t none[6]; int i;
-    for (i = 0; i < 4; i++) if (!memcmp(warned[i].a, a, 6)) return i;
-    for (i = 0; i < 3 && memcmp(warned[i].a, none, 6); i++) { }
-    memset(&warned[i], 0, sizeof warned[i]); memcpy(warned[i].a, a, 6);
-    nvs_handle_t h; char k[16]; snprintf(k, sizeof k, "w%02x%02x%02x%02x%02x%02x", a[5], a[4], a[3], a[2], a[1], a[0]);
-    if (nvs_open("warn", NVS_READONLY, &h) == ESP_OK) { nvs_get_u32(h, k, &warned[i].at); nvs_close(h); }
-    return i;
-}
-static bool warn_due(int i)
-{
-    if (warned[i].up && up_now() - warned[i].up < WARN_EVERY_S) return false;
-    return !warned[i].at || !time_set || unix_now() - warned[i].at >= WARN_EVERY_S;
-}
-static void warn_done(int i)
-{
-    const uint8_t *a = warned[i].a; warned[i].up = up_now(); warned[i].at = time_set ? unix_now() : 0;
-    nvs_handle_t h; char k[16]; snprintf(k, sizeof k, "w%02x%02x%02x%02x%02x%02x", a[5], a[4], a[3], a[2], a[1], a[0]);
-    if (warned[i].at && nvs_open("warn", NVS_READWRITE, &h) == ESP_OK) { nvs_set_u32(h, k, warned[i].at); nvs_commit(h); nvs_close(h); }
-}
-static void go_to(const ble_addr_t *a) { target = *a; app_disconnect(); rescan(); }
-static void visit_end(void)
-{
-    visit_until = 0; ble_addr_t home;
-    printf("VISIT over\n");
-    if (target_str[0] && parse_addr(target_str, &home)) go_to(&home);
-}
 static void warn_tick(void)
 {
-    if (now_ms() < warn_look_ms || sync_running || live.active) return;
-    warn_look_ms = now_ms() + 5000;
-    if (visit_until && now_ms() > visit_until) { visit_end(); return; }
+    static struct { uint32_t serial, at, up; } warned[WATCHES_MAX];        /* at: unix, or 0 and up: uptime */
+    static int64_t look_ms;
+    if (now_ms() < look_ms || sync_running) return;
+    look_ms = now_ms() + 5000;
     int h = hook_failing(), hour = (unix_now() + (int32_t)tz_offset) / 3600 % 24;
-    if (!h) { if (watch_serial) notify_remove(watch_serial, WARN_ID); if (visit_until) visit_end(); return; }
-    if (!have_target || (time_set && (hour < 8 || hour >= 21))) return;
-    int i = warn_slot(target.val);
-    if (watch_serial && notify_enabled() && warn_due(i)) {
-        uint32_t d; notify_t n = { .watch = watch_serial, .id = WARN_ID, .title = "Uploads have stopped" };
+    EACH_LINK {
+        if (!L->serial || !L->init_done || !notify_enabled()) continue;
+        if (!h) { notify_remove(L->serial, WARN_ID); continue; }
+        if (time_set && (hour < 8 || hour >= 21)) continue;
+        int i = 0; while (i < WATCHES_MAX - 1 && warned[i].serial && warned[i].serial != L->serial) i++;
+        nvs_handle_t nv; char k[16]; snprintf(k, sizeof k, "s%08lx", (unsigned long)L->serial);
+        if (warned[i].serial != L->serial) {
+            memset(&warned[i], 0, sizeof warned[i]); warned[i].serial = L->serial;
+            if (nvs_open("warn", NVS_READONLY, &nv) == ESP_OK) { nvs_get_u32(nv, k, &warned[i].at); nvs_close(nv); }
+        }
+        if (warned[i].up && up_now() - warned[i].up < WARN_EVERY_S) continue;
+        if (warned[i].at && time_set && unix_now() - warned[i].at < WARN_EVERY_S) continue;
+        uint32_t d; notify_t n = { .watch = L->serial, .id = WARN_ID, .title = "Uploads have stopped" };
         snprintf(n.body, sizeof n.body, "The Garmin bridge has not uploaded anything for %d hours. %d waiting. Check its Wi-Fi and the webhook.", h, hook_queue(&d));
-        stamp(&n); notify_add(&n); warn_done(i);
-        printf("WARN sent to watch %lu\n", (unsigned long)watch_serial);
-        if (visit_until) visit_until = now_ms() + 60 * 1000;            /* time to fetch the words */
-        else warn_look_ms = now_ms() + 60 * 1000;
-        return;
-    }
-    if (visit_until) return;
-    ble_addr_t peer[MYNEWT_VAL(BLE_STORE_MAX_BONDS)]; int np = 0;
-    if (ble_store_util_bonded_peers(peer, &np, MYNEWT_VAL(BLE_STORE_MAX_BONDS))) return;
-    for (int k = 0; k < np; k++) {
-        if (!memcmp(peer[k].val, target.val, 6)) continue;
-        int s = warn_slot(peer[k].val);
-        if (!warn_due(s) || (warned[s].tried_ms && now_ms() - warned[s].tried_ms < VISIT_AGAIN_MS)) continue;
-        warned[s].tried_ms = now_ms(); visit_until = now_ms() + VISIT_MS;
-        printf("VISIT another watch\n"); go_to(&peer[k]);
-        return;
+        stamp(&n); notify_add(&n);
+        warned[i].up = up_now(); warned[i].at = time_set ? unix_now() : 0;
+        if (warned[i].at && nvs_open("warn", NVS_READWRITE, &nv) == ESP_OK) { nvs_set_u32(nv, k, warned[i].at); nvs_commit(nv); nvs_close(nv); }
+        printf("WARN sent to watch %lu\n", (unsigned long)L->serial);
     }
 }
 
+#define SETUP_MS (90 * 1000)            /* a connection that is of no use after that makes room */
+static void tick(void)
+{
+    bool live = false;
+    if (now_ms() - last_rescan_ms > 15000) rescan();
+    if (syncing && cur.active && now_ms() - cur.last_ms > 30000) {
+        select_link(syncing);
+        printf("SYNC_TIMEOUT %s off=%lu\n", cur.name, (unsigned long)cur.off);
+        if (cur.got_resp) transfer_ack(TR_ABORT, cur.off);
+        file_done(false);
+    }
+    EACH_LINK {
+        if (L->ring_until && now_ms() >= L->ring_until) send_ring(false);
+        if (L->pbtx.active && now_ms() - L->pbtx.last_ms > 10000) pbtx_done("timeout");
+        if (L->live.active && now_ms() > L->live.until) live_finish();
+        live |= L->live.active;
+        if (!L->init_done && !L->need_pin && L->conn != BLE_HS_CONN_HANDLE_NONE && now_ms() - L->since_ms > SETUP_MS) {
+            printf("LINK %d was never set up\n", (int)(L - links)); L->since_ms = now_ms();
+            ble_gap_terminate(L->conn, BLE_ERR_REM_USER_CONN_TERM);
+        }
+    }
+    link_t *next = NULL;                        /* the one that has waited longest */
+    for (link_t *l = links; l < links + LINKS; l++) if (l->used && l->init_done && l->sync_at && now_ms() >= l->sync_at && (!next || l->sync_at < next->sync_at)) next = l;
+    if (next && !sync_running && !live) { select_link(next); start_sync(); }
+    if (!sync_running && !live) hook_tick();
+    warn_tick();
+}
 static void gfdi_task(void *arg)
 {
-    static ev_t ev;
+    static ev_t ev; int64_t tick_ms = 0;
     learn_stored();
-    gfdi_decoder_init(&decoder, dec_buf, dec_tmp, sizeof dec_buf, on_frame, NULL);
     for (;;) {
         gfdi_alive_ms = now_ms();
-        if (ring_until && now_ms() >= ring_until) send_ring(false);
-        if (xQueueReceive(evq, &ev, pdMS_TO_TICKS(500)) != pdTRUE) {
-            if (conn_h == BLE_HS_CONN_HANDLE_NONE && now_ms() - last_rescan_ms > 15000) rescan();
-            if (pbtx.active && now_ms() - pbtx.last_ms > 10000) pbtx_done("timeout");
-            if (auto_sync_at && init_done && !sync_running && now_ms() >= auto_sync_at) { auto_sync_at = 0; printf("AUTO_SYNC\n"); start_sync(); }
-            if (cur.active && now_ms() - cur.last_ms > 30000) { printf("SYNC_TIMEOUT %s off=%lu\n", cur.name, (unsigned long)cur.off); if (cur.got_resp) transfer_ack(TR_ABORT, cur.off); file_done(false); }
-            if (live.active && now_ms() > live.until) live_finish();
-            if (!sync_running && !live.active) hook_tick();
-            warn_tick();
-            continue;
-        }
+        if (now_ms() - tick_ms >= 500) { tick(); tick_ms = now_ms(); }
+        if (xQueueReceive(evq, &ev, pdMS_TO_TICKS(250)) != pdTRUE) continue;
+        if (ev.link < LINKS) select_link(&links[ev.link]);
         switch (ev.kind) {
-        case EV_NOTIFY: on_ml_packet(ev.d, ev.len); break;
-        case EV_LINK_UP: printf("LINK_UP sending close-all\n"); send_ml_ctl(5, 0, 0, false); break;
-        case EV_DISC: reset_link_state(); break;
+        case EV_NOTIFY: if (L->dec_buf) on_ml_packet(ev.d, ev.len); break;
+        case EV_LINK_UP:
+            if (!L->dec_buf && (L->dec_buf = malloc(DEC_SIZE))) gfdi_decoder_init(&L->decoder, L->dec_buf, dec_tmp, DEC_SIZE, on_frame, NULL);
+            if (!L->dec_buf) { printf("LINK_UP out of memory\n"); ble_gap_terminate(L->conn, BLE_ERR_REM_USER_CONN_TERM); break; }
+            printf("LINK_UP %d sending close-all\n", ev.link); send_ml_ctl(5, 0, 0, false); break;
+        case EV_DISC: reset_link(); break;
         case EV_PBTX: { pbtx_item_t it; memcpy(&it, ev.d, sizeof it);
-            if (gfdi_handle < 0) { free(it.buf); break; }
-            if (pbq_n < 4) { pbq[pbq_n++] = it; pbtx_start_next(); } else free(it.buf);
+            if (L->gfdi_handle < 0) { free(it.buf); break; }
+            if (L->pbq_n < 4) { L->pbq[L->pbq_n++] = it; pbtx_start_next(); } else free(it.buf);
             break; }
-        case EV_TELL: { notify_t *n; memcpy(&n, ev.d, sizeof n); stamp(n); notify_add(n); if (n->alert && can_ring && n->watch == watch_serial) send_ring(true); free(n); break; }
-        case EV_UNTELL: { uint32_t x[2]; memcpy(x, ev.d, sizeof x); notify_remove(x[0], x[1]); break; }
+        case EV_TELL: { notify_t *n; memcpy(&n, ev.d, sizeof n); stamp(n);
+            bool here = false;
+            EACH_LINK if (L->serial == n->watch) { here = true; notify_add(n); if (n->alert && L->can_ring) send_ring(true); break; }
+            if (!here) notify_add(n);                       /* it just left: waits until it is back */
+            free(n); break; }
+        case EV_UNTELL: { uint32_t x[2]; memcpy(x, ev.d, sizeof x); bool here = false;
+            EACH_LINK if (L->serial == x[0]) { here = true; notify_remove(x[0], x[1]); }
+            if (!here) notify_remove(x[0], x[1]);           /* it waits for a watch that is away */
+            break; }
         case EV_CMD: ev.d[ev.len] = 0; handle_cmd((char *)ev.d); break;
         }
     }
 }
 
-static void post(ev_kind_t k, const void *d, size_t n)
+#define NO_LINK 255
+static void post_link(ev_kind_t k, int link, const void *d, size_t n)
 {
-    ev_t t; t.kind = k; t.len = n > 511 ? 511 : n;
+    ev_t t; t.kind = k; t.link = link; t.len = n > 511 ? 511 : n;
     if (n) memcpy(t.d, d, t.len);
     xQueueSend(evq, &t, pdMS_TO_TICKS(1000));
 }
+static void post(ev_kind_t k, const void *d, size_t n) { post_link(k, NO_LINK, d, n); }
 
-/* ---------------------------------------------------------------- BLE link */
-#define MAX_SVC 24
-#define ML_PAIRS 5                    /* Multi-Link characteristics: notify 0x2810..0x2814, write = notify + 0x10 */
-static struct { uint16_t s, e; } svcs[MAX_SVC];
-static int nsvc, cur_svc;
-static uint16_t ml_rx[ML_PAIRS], ml_tx[ML_PAIRS];   /* value handles by pair; 0 = not present */
+/* ---------------------------------------------------------------- BLE links: NimBLE host task */
 static int gap_event(struct ble_gap_event *ev, void *arg);
+static link_t *link_of(uint16_t ch)
+{
+    for (link_t *l = links; l < links + LINKS; l++) if (l->used && l->conn == ch) return l;
+    return NULL;
+}
+static bool linked(const uint8_t *a)
+{
+    for (link_t *l = links; l < links + LINKS; l++) if (l->used && !memcmp(l->addr, a, 6)) return true;
+    return false;
+}
+static link_t *free_link(void)
+{
+    for (link_t *l = links; l < links + LINKS; l++) if (!l->used) return l;
+    return NULL;
+}
+static bool is_known(const uint8_t *a) { for (int i = 0; i < nknown; i++) if (!memcmp(known[i].val, a, 6)) return true; return false; }
+static void known_refresh(void)
+{
+    ble_addr_t p[LINKS]; int n = 0;
+    if (ble_store_util_bonded_peers(p, &n, LINKS)) return;
+    nknown = 0; for (int i = 0; i < n; i++) known[i] = p[i];
+    nknown = n;
+    if (have_target && !is_known(target.val)) { known[n] = target; nknown = n + 1; }
+}
 
 static int cccd_cb(uint16_t ch, const struct ble_gatt_error *e, struct ble_gatt_attr *a, void *arg)
 {
+    link_t *l = link_of(ch);
     printf("CCCD write status=%d\n", e->status);
-    if (e->status == 0) post(EV_LINK_UP, NULL, 0);
+    if (e->status == 0 && l) post_link(EV_LINK_UP, l - links, NULL, 0);
     return 0;
 }
 
-static void disc_next_chrs(uint16_t ch);
+static void disc_next_chrs(link_t *l);
 static int chr_cb(uint16_t ch, const struct ble_gatt_error *e, const struct ble_gatt_chr *c, void *arg)
 {
+    link_t *l = link_of(ch);
+    if (!l) return 0;
     if (e->status == 0) {
         char s[BLE_UUID_STR_LEN]; ble_uuid_to_str(&c->uuid.u, s);
         unsigned id;
         if (sscanf(s, "6a4e%4x-", &id) == 1 && !strcmp(s + 8, "-667b-11e3-949a-0800200c9a66")) {
-            if (id >= 0x2810 && id < 0x2810 + ML_PAIRS) ml_rx[id - 0x2810] = c->val_handle;
-            if (id >= 0x2820 && id < 0x2820 + ML_PAIRS) ml_tx[id - 0x2820] = c->val_handle;
+            if (id >= 0x2810 && id < 0x2810 + ML_PAIRS) l->ml_rx[id - 0x2810] = c->val_handle;
+            if (id >= 0x2820 && id < 0x2820 + ML_PAIRS) l->ml_tx[id - 0x2820] = c->val_handle;
         }
-    } else if (e->status == BLE_HS_EDONE) { cur_svc++; disc_next_chrs(ch); }
+    } else if (e->status == BLE_HS_EDONE) { l->cur_svc++; disc_next_chrs(l); }
     return 0;
 }
-static void disc_next_chrs(uint16_t ch)
+static void disc_next_chrs(link_t *l)
 {
-    if (cur_svc >= nsvc) {
+    if (l->cur_svc >= l->nsvc) {
         int i = 0;
-        while (i < ML_PAIRS && !(ml_rx[i] && ml_tx[i])) i++;   /* first complete pair, as Gadgetbridge does */
-        if (i == ML_PAIRS) { printf("GATT_DONE no Multi-Link characteristics in %d services: watch not supported\n", nsvc); return; }
-        h_rx = ml_rx[i]; h_tx = ml_tx[i];
-        printf("GATT_DONE pair=%04x/%04x rx=%u tx=%u\n", 0x2810 + i, 0x2820 + i, h_rx, h_tx);
-        uint8_t on[2] = {1, 0}; ble_gattc_write_flat(ch, h_rx + 1, on, 2, cccd_cb, NULL);
+        while (i < ML_PAIRS && !(l->ml_rx[i] && l->ml_tx[i])) i++;   /* first complete pair, as Gadgetbridge does */
+        if (i == ML_PAIRS) { printf("GATT_DONE no Multi-Link characteristics in %d services: watch not supported\n", l->nsvc); return; }
+        l->rx = l->ml_rx[i]; l->tx = l->ml_tx[i];
+        printf("GATT_DONE pair=%04x/%04x rx=%u tx=%u\n", 0x2810 + i, 0x2820 + i, l->rx, l->tx);
+        uint8_t on[2] = {1, 0}; ble_gattc_write_flat(l->conn, l->rx + 1, on, 2, cccd_cb, NULL);
         return;
     }
-    ble_gattc_disc_all_chrs(ch, svcs[cur_svc].s, svcs[cur_svc].e, chr_cb, NULL);
+    ble_gattc_disc_all_chrs(l->conn, l->svcs[l->cur_svc].s, l->svcs[l->cur_svc].e, chr_cb, NULL);
 }
 static int svc_cb(uint16_t ch, const struct ble_gatt_error *e, const struct ble_gatt_svc *s, void *arg)
 {
-    if (e->status == 0) { if (nsvc < MAX_SVC) { svcs[nsvc].s = s->start_handle; svcs[nsvc].e = s->end_handle; nsvc++; } }
-    else if (e->status == BLE_HS_EDONE) { cur_svc = 0; disc_next_chrs(ch); }
+    link_t *l = link_of(ch);
+    if (!l) return 0;
+    if (e->status == 0) { if (l->nsvc < MAX_SVC) { l->svcs[l->nsvc].s = s->start_handle; l->svcs[l->nsvc].e = s->end_handle; l->nsvc++; } }
+    else if (e->status == BLE_HS_EDONE) { l->cur_svc = 0; disc_next_chrs(l); }
     return 0;
 }
 
+/* The radio is shared by Wi-Fi, the connections and the search for the other watches. Somebody who is adding a watch gets all
+ * of it; otherwise it listens 60 of every 100 ms while no watch is connected, and 30 with one. */
+static volatile int64_t near_until;     /* ms; the list of nearby watches is being looked at */
+static bool anybody_missing(void)
+{
+    for (int i = 0; i < nknown; i++) if (!linked(known[i].val)) return true;
+    return false;
+}
 static void start_scan(void)
 {
+    bool near = now_ms() < near_until, some = false;
+    if (ble_gap_disc_active() || ble_gap_conn_active()) return;
+    if (!near && (!anybody_missing() || sync_running)) return;
+    for (link_t *l = links; l < links + LINKS; l++) some |= l->used;
     struct ble_gap_disc_params p = { .passive = 0, .filter_duplicates = 1 };
+    if (!near) { p.itvl = 160; p.window = some ? 48 : 96; }     /* of 0.625 ms */
     ble_gap_disc(own_addr_type, BLE_HS_FOREVER, &p, gap_event, NULL);
 }
-
 static void rescan(void)
 {
     /* controller-side duplicate filtering hides devices already seen: restart the scan to see them again */
-    if (conn_h != BLE_HS_CONN_HANDLE_NONE || !ble_hs_synced()) return;
+    if (!ble_hs_synced() || ble_gap_conn_active()) return;
     last_rescan_ms = now_ms();
     if (ble_gap_disc_active()) ble_gap_disc_cancel();
     start_scan();
 }
 
+static void on_disc(const struct ble_gap_disc_desc *d)
+{
+    disc_count++;
+    struct ble_hs_adv_fields f;
+    if (ble_hs_adv_parse_fields(&f, d->data, d->length_data) == 0) {
+        char name[24] = "";
+        if (f.name && f.name_len) { int n = f.name_len < 23 ? f.name_len : 23; memcpy(name, f.name, n); name[n] = 0; }
+        bool garmin = (f.mfg_data_len >= 2 && f.mfg_data[0] == 0x87 && f.mfg_data[1] == 0x00) || strcasestr(name, "garmin") || strcasestr(name, "forerunner");
+        int slot = -1, oldest = 0;
+        for (int i = 0; i < 8; i++) {
+            if (memcmp(near_[i].a.val, d->addr.val, 6) == 0 && near_[i].seen_ms) { slot = i; break; }
+            if (near_[i].seen_ms < near_[oldest].seen_ms) oldest = i;
+        }
+        if (slot < 0 && garmin) slot = oldest;
+        if (slot >= 0) {
+            near_[slot].a = d->addr; near_[slot].rssi = d->rssi; near_[slot].seen_ms = now_ms(); near_[slot].garmin = garmin;
+            if (name[0]) strlcpy(near_[slot].name, name, sizeof near_[slot].name);
+        }
+    }
+    if (!is_known(d->addr.val) || linked(d->addr.val) || sync_running || !free_link()) return;
+    printf("FOUND watch ..%02x:%02x rssi=%d\n", d->addr.val[1], d->addr.val[0], d->rssi);
+    ble_gap_disc_cancel();
+    int rc = ble_gap_connect(own_addr_type, &d->addr, 10000, NULL, gap_event, NULL);
+    if (rc) { printf("connect rc=%d\n", rc); start_scan(); }
+}
+
 static int gap_event(struct ble_gap_event *ev, void *arg)
 {
+    link_t *l;
     switch (ev->type) {
-    case BLE_GAP_EVENT_DISC: {
-        disc_count++;
-        struct ble_hs_adv_fields f;
-        if (ble_hs_adv_parse_fields(&f, ev->disc.data, ev->disc.length_data) == 0) {
-            char name[24] = "";
-            if (f.name && f.name_len) { int n = f.name_len < 23 ? f.name_len : 23; memcpy(name, f.name, n); name[n] = 0; }
-            bool garmin = (f.mfg_data_len >= 2 && f.mfg_data[0] == 0x87 && f.mfg_data[1] == 0x00) || strcasestr(name, "garmin") || strcasestr(name, "forerunner");
-            int slot = -1, oldest = 0;
-            for (int i = 0; i < 8; i++) {
-                if (memcmp(near_[i].a.val, ev->disc.addr.val, 6) == 0 && near_[i].seen_ms) { slot = i; break; }
-                if (near_[i].seen_ms < near_[oldest].seen_ms) oldest = i;
-            }
-            if (slot < 0 && garmin) slot = oldest;
-            if (slot >= 0) {
-                near_[slot].a = ev->disc.addr; near_[slot].rssi = ev->disc.rssi; near_[slot].seen_ms = now_ms(); near_[slot].garmin = garmin;
-                if (name[0]) strlcpy(near_[slot].name, name, sizeof near_[slot].name);
-            }
+    case BLE_GAP_EVENT_DISC: on_disc(&ev->disc); break;
+    case BLE_GAP_EVENT_CONNECT: {
+        printf("CONNECT status=%d\n", ev->connect.status);
+        struct ble_gap_conn_desc d;
+        if (ev->connect.status == 0 && ble_gap_conn_find(ev->connect.conn_handle, &d) == 0) {
+            if (!(l = free_link())) { ble_gap_terminate(ev->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM); break; }
+            l->conn = ev->connect.conn_handle; l->mtu = 23; l->rx = l->tx = 0; l->need_pin = false; l->nsvc = 0; l->since_ms = now_ms();
+            memcpy(l->addr, d.peer_id_addr.val, 6);
+            memset(l->ml_rx, 0, sizeof l->ml_rx); memset(l->ml_tx, 0, sizeof l->ml_tx);
+            l->used = true;
+            printf("LINK %d security_initiate rc=%d\n", (int)(l - links), ble_gap_security_initiate(l->conn));
         }
-        if (have_target && memcmp(ev->disc.addr.val, target.val, 6) == 0) {
-            printf("FOUND target rssi=%d\n", ev->disc.rssi);
-            ble_gap_disc_cancel();
-            int rc = ble_gap_connect(own_addr_type, &ev->disc.addr, 10000, NULL, gap_event, NULL);
-            if (rc) { printf("connect rc=%d\n", rc); start_scan(); }
-        }
+        start_scan();
         break;
     }
-    case BLE_GAP_EVENT_CONNECT:
-        printf("CONNECT status=%d\n", ev->connect.status);
-        if (ev->connect.status == 0) {
-            conn_h = ev->connect.conn_handle; mtu = 23; h_rx = h_tx = 0;
-            memset(ml_rx, 0, sizeof ml_rx); memset(ml_tx, 0, sizeof ml_tx);
-            printf("security_initiate rc=%d\n", ble_gap_security_initiate(conn_h));
-        } else start_scan();
-        break;
     case BLE_GAP_EVENT_DISCONNECT:
-        printf("DISCONNECT reason=%d (0x%x)\n", ev->disconnect.reason, ev->disconnect.reason);
-        conn_h = BLE_HS_CONN_HANDLE_NONE; need_pin = false;
-        post(EV_DISC, NULL, 0);
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        start_scan();
+        l = link_of(ev->disconnect.conn.conn_handle);
+        printf("DISCONNECT reason=%d (0x%x) link=%d\n", ev->disconnect.reason, ev->disconnect.reason, l ? (int)(l - links) : -1);
+        if (l) { l->conn = BLE_HS_CONN_HANDLE_NONE; l->need_pin = false; post_link(EV_DISC, l - links, NULL, 0); }
+        last_rescan_ms = now_ms() - 14000;      /* look for it in a second */
         break;
     case BLE_GAP_EVENT_PASSKEY_ACTION:
         printf("PASSKEY_ACTION action=%d\n", ev->passkey.params.action);
-        if (ev->passkey.params.action == BLE_SM_IOACT_INPUT) { need_pin = true; printf("NEED_PIN\n"); }
+        if (ev->passkey.params.action == BLE_SM_IOACT_INPUT && (l = link_of(ev->passkey.conn_handle))) { l->need_pin = true; printf("NEED_PIN\n"); }
         break;
     case BLE_GAP_EVENT_ENC_CHANGE:
-        printf("ENC_CHANGE status=%d\n", ev->enc_change.status); need_pin = false;
+        printf("ENC_CHANGE status=%d\n", ev->enc_change.status);
+        if ((l = link_of(ev->enc_change.conn_handle))) l->need_pin = false;
         if (ev->enc_change.status == 0) {
             struct ble_gap_conn_desc d; ble_gap_conn_find(ev->enc_change.conn_handle, &d);
             printf("encrypted=%d authenticated=%d bonded=%d\n", d.sec_state.encrypted, d.sec_state.authenticated, d.sec_state.bonded);
+            known_refresh();
             ble_gattc_exchange_mtu(ev->enc_change.conn_handle, NULL, NULL);
         }
         break;
     case BLE_GAP_EVENT_MTU:
-        mtu = ev->mtu.value; printf("MTU %d\n", mtu);
-        nsvc = 0; ble_gattc_disc_all_svcs(ev->mtu.conn_handle, svc_cb, NULL);
+        printf("MTU %d\n", ev->mtu.value);
+        if (!(l = link_of(ev->mtu.conn_handle))) break;
+        l->mtu = ev->mtu.value; l->nsvc = 0; ble_gattc_disc_all_svcs(l->conn, svc_cb, NULL);
         break;
     case BLE_GAP_EVENT_NOTIFY_RX: {
-        if (ev->notify_rx.attr_handle != h_rx) break;
+        l = link_of(ev->notify_rx.conn_handle);
+        if (!l || ev->notify_rx.attr_handle != l->rx) break;
         uint8_t buf[512]; uint16_t n = OS_MBUF_PKTLEN(ev->notify_rx.om);
         if (n > sizeof buf) n = sizeof buf;
         os_mbuf_copydata(ev->notify_rx.om, 0, n, buf);
-        post(EV_NOTIFY, buf, n);
+        post_link(EV_NOTIFY, l - links, buf, n);
         break;
     }
     case BLE_GAP_EVENT_REPEAT_PAIRING: {
@@ -1204,7 +1297,8 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
 static void on_sync(void)
 {
     ble_hs_id_infer_auto(0, &own_addr_type);
-    printf("SYNCED scanning for target\n");
+    known_refresh();
+    printf("SYNCED looking for %d watches\n", nknown);
     start_scan();
 }
 static void host_task(void *p) { nimble_port_run(); nimble_port_freertos_deinit(); }
@@ -1212,16 +1306,15 @@ static void host_task(void *p) { nimble_port_run(); nimble_port_freertos_deinit(
 /* ---------------------------------------------------------------- serial commands */
 static void run_line(char *line)
 {
-    if (!strncmp(line, "pin ", 4) && conn_h != BLE_HS_CONN_HANDLE_NONE) {
-        struct ble_sm_io io = { .action = BLE_SM_IOACT_INPUT, .passkey = strtoul(line + 4, NULL, 10) };
-        printf("inject pin rc=%d\n", ble_sm_inject_io(conn_h, &io));
-    } else if (!strcmp(line, "unbond")) { ble_store_clear(); printf("bonds cleared\n"); }
-    else if (!strcmp(line, "disc") && conn_h != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(conn_h, BLE_ERR_REM_USER_CONN_TERM);
+    if (!strncmp(line, "pin ", 4)) app_enter_pin(strtoul(line + 4, NULL, 10));
+    else if (!strcmp(line, "unbond")) app_unbond();
+    else if (!strncmp(line, "forget ", 7)) printf("forget %s\n", app_forget(line + 7) ? "ok" : "not paired");
+    else if (!strcmp(line, "disc")) app_disconnect("");
     else if (!strncmp(line, "pbtest ", 7)) { char u[200]; sscanf(line + 7, "%199s", u); pbhttp_selftest(u, strstr(line, " post") != NULL); }
     else if (!strncmp(line, "oauthtest ", 10)) { char e[80]; printf("oauthtest %s\n", pbhttp_oauth_submit(line + 10, e, sizeof e) ? "sent" : e); }
     else if (!strcmp(line, "mem")) print_mem();
     else if (!strcmp(line, "near")) { app_near_t n[8]; int c = app_nearby(n, 8); for (int i = 0; i < c; i++) printf("NEAR %s '%s' rssi=%d age=%us\n", n[i].addr, n[i].name, n[i].rssi, (unsigned)n[i].age_s); printf("NEAR_DONE %d disc_events=%lu\n", c, (unsigned long)disc_count); }
-    else if (!strncmp(line, "target ", 7)) printf("target %s\n", app_set_target(line + 7) ? "ok" : "invalid");
+    else if (!strncmp(line, "target ", 7)) { const char *why = app_set_target(line + 7); printf("target %s\n", why ? why : "ok"); }
     else if (!strncmp(line, "wifi ", 5)) wifi_mgr_serial(line + 5);
     else if (!strcmp(line, "ota check") || !strcmp(line, "ota install")) printf("ota %s\n", ota_request(line[4] == 'i') ? "started" : "already running");
     else if (!strncmp(line, "ota install ", 12)) printf("ota %s\n", ota_install_tag(line + 12) ? "started" : "already running, or not a version tag");
@@ -1251,40 +1344,78 @@ bool app_console(const char *line)
 }
 
 /* ---------------------------------------------------------------- app.h API */
+static link_t *link_by_serial(uint32_t serial)
+{
+    for (link_t *l = links; serial && l < links + LINKS; l++) if (l->used && l->serial == serial) return l;
+    return NULL;
+}
 const char *app_notify(const notify_t *n)
 {
-    if (conn_h == BLE_HS_CONN_HANDLE_NONE || !watch_serial || n->watch != watch_serial) return "this watch is not connected";
-    if (!notify_enabled()) return "this watch takes no notifications";
+    link_t *l = link_by_serial(n->watch);
+    if (!l || !l->init_done) return "this watch is not connected";
+    if (!notify_enabled_on(l - links)) return "this watch takes no notifications";
     notify_t *copy = malloc(sizeof *copy);
     if (!copy) return "out of memory";
     *copy = *n;
-    ev_t e; e.kind = EV_TELL; e.len = sizeof copy; memcpy(e.d, &copy, sizeof copy);
+    ev_t e; e.kind = EV_TELL; e.link = NO_LINK; e.len = sizeof copy; memcpy(e.d, &copy, sizeof copy);
     if (xQueueSend(evq, &e, pdMS_TO_TICKS(1000)) != pdTRUE) { free(copy); return "busy"; }
     return NULL;
 }
 void app_notify_remove(uint32_t watch, uint32_t id) { uint32_t x[2] = { watch, id }; post(EV_UNTELL, x, sizeof x); }
+static void addr_str(char out[18], const uint8_t *v) { snprintf(out, 18, "%02x:%02x:%02x:%02x:%02x:%02x", v[5], v[4], v[3], v[2], v[1], v[0]); }
+int app_links(app_link_t *out, int max)
+{
+    int n = 0;
+    for (int i = 0; i < nknown && n < max; i++) {
+        app_link_t *o = &out[n++]; memset(o, 0, sizeof *o); addr_str(o->addr, known[i].val); memcpy(o->raw, known[i].val, 6);
+        o->buttons = "unknown";
+        for (link_t *l = links; l < links + LINKS; l++) {
+            if (!l->used || memcmp(l->addr, known[i].val, 6)) continue;
+            o->serial = l->serial; o->connected = l->conn != BLE_HS_CONN_HANDLE_NONE; o->ready = l->init_done; o->need_pin = l->need_pin;
+            o->syncing = syncing == l; o->notifications = l->init_done && notify_enabled_on(l - links); o->can_alert = l->can_ring; o->buttons = notify_style_on(l - links);
+        }
+    }
+    return n;
+}
 void app_get_status(app_status_t *s)
 {
     memset(s, 0, sizeof *s);
-    s->watch_serial = watch_serial; s->notify_ready = notify_enabled(); s->can_alert = can_ring; s->notify_style = notify_style(); s->cfg_legacy = cfg_legacy;
-    s->ble_connected = conn_h != BLE_HS_CONN_HANDLE_NONE; s->gfdi_ready = gfdi_handle >= 0; s->init_done = init_done;
-    s->sync_running = sync_running; s->need_pin = need_pin; s->have_target = have_target; s->mtu = mtu;
+    app_link_t l[LINKS + 1]; s->watches = app_links(l, LINKS + 1);
+    for (int i = 0; i < s->watches; i++) { s->connected += l[i].connected; s->ready += l[i].ready; s->need_pin |= l[i].need_pin; }
+    s->cfg_legacy = cfg_legacy; s->sync_running = sync_running;
     s->stat_ok = stat_ok; s->stat_fail = stat_fail; s->stat_skip = stat_skip;
     if (cur.active) { strlcpy(s->cur_file, cur.name, sizeof s->cur_file); s->cur_off = cur.off; s->cur_size = cur.size; }
     s->last_sync_unix = last_sync_unix;
     s->cfg_archive = cfg_archive; s->cfg_all_types = cfg_all_types; s->cfg_auto_dump = cfg_auto_dump; s->cfg_auto_update = cfg_auto_update; s->cfg_health = cfg_health; s->cfg_net_debug = cfg_net_debug;
-    strlcpy(s->target, target_str, sizeof s->target);
     s->time_set = time_set; s->unix_now = time_set ? unix_now() : 0; s->tz_offset = tz_offset;
 }
 void app_command(const char *cmd) { post(EV_CMD, cmd, strlen(cmd)); }
 void app_enter_pin(uint32_t pin)
 {
-    if (conn_h == BLE_HS_CONN_HANDLE_NONE) return;
-    struct ble_sm_io io = { .action = BLE_SM_IOACT_INPUT, .passkey = pin };
-    printf("inject pin rc=%d\n", ble_sm_inject_io(conn_h, &io));
+    for (link_t *l = links; l < links + LINKS; l++) {
+        if (!l->used || !l->need_pin) continue;
+        struct ble_sm_io io = { .action = BLE_SM_IOACT_INPUT, .passkey = pin };
+        printf("inject pin rc=%d\n", ble_sm_inject_io(l->conn, &io));
+    }
 }
-void app_disconnect(void) { if (conn_h != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(conn_h, BLE_ERR_REM_USER_CONN_TERM); }
-void app_unbond(void) { ble_store_clear(); printf("bonds cleared\n"); }
+void app_disconnect(const char *addr)
+{
+    ble_addr_t a; bool one = addr[0];
+    if (one && !parse_addr(addr, &a)) return;
+    for (link_t *l = links; l < links + LINKS; l++) if (l->used && l->conn != BLE_HS_CONN_HANDLE_NONE && (!one || !memcmp(l->addr, a.val, 6))) ble_gap_terminate(l->conn, BLE_ERR_REM_USER_CONN_TERM);
+}
+static void clear_target(void) { have_target = false; target_str[0] = 0; cfg_save_str("target", ""); }
+bool app_forget(const char *addr)
+{
+    ble_addr_t a, p[LINKS]; int n = 0; bool ok = false;
+    if (!parse_addr(addr, &a)) return false;
+    app_disconnect(addr);
+    if (have_target && !memcmp(target.val, a.val, 6)) { clear_target(); ok = true; }
+    if (ble_store_util_bonded_peers(p, &n, LINKS) == 0) for (int i = 0; i < n; i++) if (!memcmp(p[i].val, a.val, 6)) { ble_store_util_delete_peer(&p[i]); ok = true; }
+    watches_forget(a.val); known_refresh();
+    return ok;
+}
+void app_unbond(void) { app_disconnect(""); ble_store_clear(); clear_target(); known_refresh(); printf("bonds cleared\n"); }
 void app_set_config(const char *key, bool v)
 {
     if (!strcmp(key, "archive")) cfg_archive = v;
@@ -1297,23 +1428,26 @@ void app_set_config(const char *key, bool v)
     else return;
     cfg_save(key, v);
 }
-bool app_set_target(const char *addr)
+const char *app_set_target(const char *addr)
 {
     ble_addr_t a;
-    if (addr[0] && !parse_addr(addr, &a)) return false;
-    if (addr[0] && have_target && !strcasecmp(addr, target_str)) return true;
-    app_disconnect();
-    if (!addr[0]) have_target = false; else { target = a; have_target = true; }
-    visit_until = 0;
+    if (!addr[0]) { clear_target(); known_refresh(); return NULL; }
+    if (!parse_addr(addr, &a)) return "invalid address";
+    known_refresh();
+    if (is_known(a.val)) { last_rescan_ms = 0; return NULL; }
+    if (nknown - (have_target && nknown > LINKS) >= LINKS) return "three watches are paired already: forget one first";
+    target = a; have_target = true;
     strlcpy(target_str, addr, sizeof target_str);
     cfg_save_str("target", target_str);
+    known_refresh(); last_rescan_ms = 0;
     printf("target=%s\n", target_str);
-    rescan();
-    return true;
+    return NULL;
 }
 int app_nearby(app_near_t *out, int max)
 {
     int n = 0;
+    if (now_ms() >= near_until) last_rescan_ms = 0;      /* search with all there is, for as long as somebody looks */
+    near_until = now_ms() + 15000;
     for (int i = 0; i < 8 && n < max; i++) {
         if (!near_[i].seen_ms || now_ms() - near_[i].seen_ms > 120000) continue;
         const uint8_t *v = near_[i].a.val;
@@ -1358,6 +1492,7 @@ void app_main(void)
     ble_store_config_init();
     ble_svc_gap_device_name_set("esp-garmin");
     if (target_str[0]) have_target = parse_addr(target_str, &target);
+    for (int i = 0; i < LINKS; i++) { links[i].conn = BLE_HS_CONN_HANDLE_NONE; links[i].gfdi_handle = -1; }
     nimble_port_freertos_init(host_task);
     wifi_mgr_start();
     ota_start();

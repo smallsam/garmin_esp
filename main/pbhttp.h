@@ -3,7 +3,7 @@
 #include <stddef.h>
 /* Handle a complete Smart protobuf request from the watch. If it is an HTTP service request it is executed
  * asynchronously and answered through gfdi_send_pb_response(); everything else is ignored. */
-void pbhttp_handle(uint16_t req, const uint8_t *smart, size_t len);
+void pbhttp_handle(uint32_t watch, uint16_t req, const uint8_t *smart, size_t len);
 /* Posts {"id":…,"watch":…,"answer":"…"} in a task of its own, and tries again a few times. */
 void pbhttp_answer(const char *url, uint32_t watch, uint32_t id, const char *answer);
 void pbhttp_load(void);
@@ -14,7 +14,7 @@ bool pbhttp_net_lock(uint32_t timeout_ms);
 void pbhttp_net_unlock(void);
 void pbhttp_selftest(const char *url, bool post);
 /* implemented in main.c; takes ownership of buf (malloc'ed) */
-void gfdi_send_pb_response(uint16_t req, uint8_t *buf, size_t len);
+void gfdi_send_pb_response(uint32_t watch, uint16_t req, uint8_t *buf, size_t len);
 
 typedef struct { uint32_t uptime_s; char url[100]; int status, http, ms; uint32_t bytes; } pbh_log_t;
 int  pbhttp_get_log(pbh_log_t *out, int max);               /* newest first */

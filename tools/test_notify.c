@@ -6,13 +6,13 @@
 #include <stdio.h>
 #include <string.h>
 
-static struct { int type; uint8_t p[700]; size_t n; } out[64];
+static struct { int type; uint8_t p[700]; size_t n; } out[200];
 static int sent, answers; static char answer[16]; static uint32_t answer_id;
 
 static void on_send(const uint8_t *f, size_t n)
 {
     const uint8_t *p; size_t pn; int type = gfdi_parse(f, n, &p, &pn);   /* checks length and CRC */
-    assert(type > 0 && sent < 64);
+    assert(type > 0 && sent < 200);
     out[sent].type = type; out[sent].n = pn; memcpy(out[sent++].p, p, pn);
 }
 static void on_answer(const notify_t *n, const char *a) { answers++; answer_id = n->id; strcpy(answer, a); assert(!strcmp(n->reply, "https://x/y")); }
@@ -128,8 +128,34 @@ static void two_watches(void)
     sent = 0; x.watch = 0; notify_add(&x); assert(sent == 0);
 }
 
+/* Two watches at the same time, each on its own link and with its own state. */
+static void both_connected(void)
+{
+    uint8_t b[64], all[1000]; size_t len; notify_init(on_send, on_answer); answers = 0;
+    notify_select(1); notify_set_watch(B); notify_on_subscription((uint8_t[]){1, 0}, 2);
+    notify_select(0); notify_set_watch(A); assert(notify_enabled_on(1) && !notify_enabled_on(0) && !notify_enabled());
+    notify_on_subscription((uint8_t[]){1, 0}, 2);
+    notify_t x = make(7), y = make(7); y.watch = B; strcpy(y.title, "For B"); strcpy(y.body, "b");
+    sent = 0; notify_add(&x); notify_select(1); notify_add(&y); assert(sent == 2);
+    /* both fetch their words, a piece of one between pieces of the other */
+    notify_set_max_packet(50); notify_select(0); notify_set_max_packet(50);
+    sent = 0; notify_on_control(b, words(b, 7, true)); notify_select(1); notify_on_control(b, words(b, 7, true)); assert(sent == 4);
+    size_t of[2] = { rd16(out[1].p), rd16(out[3].p) }, got[2] = { 0 }; uint8_t txt[2][600]; int i[2] = { 1, 3 };
+    for (int go = 1; go;) { go = 0; for (int k = 0; k < 2; k++) { if (got[k] >= of[k]) continue; memcpy(txt[k] + got[k], out[i[k]].p + 6, out[i[k]].n - 6); got[k] += out[i[k]].n - 6; notify_select(k); i[k] = sent; if (got[k] < of[k]) { notify_on_data_status((uint8_t[]){ST_ACK, 0}, 2); go = 1; } } }
+    const uint8_t *t = attribute(txt[0], of[0], 1, &len); assert(len == 17 && !memcmp(t, "Feed the chickens", 17));
+    t = attribute(txt[1], of[1], 1, &len); assert(len == 5 && !memcmp(t, "For B", 5)); (void)all;
+    notify_select(1); act(128, 7, 2); assert(answers == 1 && !strcmp(answer, "no"));
+    notify_select(0); act(128, 7, 1); assert(answers == 2 && !strcmp(answer, "yes"));      /* the same id on the other one is still there */
+    notify_select(1); notify_link_down(); assert(!notify_enabled_on(1) && notify_enabled_on(0)); notify_select(0);
+    for (uint32_t k = 50; k < 70; k++) { x = make(k); notify_add(&x); }                     /* many for A push out only those of A */
+    notify_select(1); notify_set_watch(B); y = make(9); y.watch = B; notify_add(&y); notify_select(0); for (uint32_t k = 70; k < 90; k++) { x = make(k); notify_add(&x); }
+    notify_select(1); sent = 0; notify_on_subscription((uint8_t[]){1, 0}, 2); assert(sent == 2 && rd32(out[1].p + 4) == 9);
+    notify_link_down(); notify_select(0);
+}
+
 int main(void)
 {
+    both_connected();
     two_watches();
     named_watch(); accept_watch(); late_watch(); small_packets();
     uint8_t b[64], all[1000]; size_t n, len; const uint8_t *a;
@@ -188,7 +214,7 @@ int main(void)
 
     /* more than fit: the oldest goes */
     for (uint32_t i = 20; i < 40; i++) { sent = 0; one = make(i); notify_add(&one); }
-    assert(sent == 2 && out[0].p[0] == 2 && out[1].p[3] == 8);
+    assert(sent == 2 && out[0].p[0] == 2 && out[1].p[3] == 12);
 
     /* an app name, and nonsense of every length */
     sent = 0; notify_on_control((uint8_t[]){1, 'a', 0, 0}, 4); n = collect(all, 1); assert(!memcmp(all + 6, "Reminder", 8));

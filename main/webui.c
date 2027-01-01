@@ -96,15 +96,9 @@ static esp_err_t h_status(httpd_req_t *r)
     cJSON_AddStringToObject(j, "fw", ota_running_version());
     cJSON_AddNumberToObject(j, "uptime", esp_timer_get_time() / 1000000);
     cJSON_AddNumberToObject(j, "heap", esp_get_free_heap_size()); cJSON_AddNumberToObject(j, "heap_min", esp_get_minimum_free_heap_size()); cJSON_AddNumberToObject(j, "heap_block", heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-    cJSON *wa = cJSON_AddObjectToObject(j, "watch");
-    cJSON_AddBoolToObject(wa, "connected", s.ble_connected);
-    cJSON_AddBoolToObject(wa, "ready", s.gfdi_ready && s.init_done);
-    cJSON_AddBoolToObject(wa, "notifications", s.notify_ready);
-    cJSON_AddStringToObject(wa, "buttons", s.notify_style);
+    cJSON *wa = cJSON_AddObjectToObject(j, "watches");      /* more about each in /api/watches */
+    cJSON_AddNumberToObject(wa, "paired", s.watches); cJSON_AddNumberToObject(wa, "connected", s.connected); cJSON_AddNumberToObject(wa, "ready", s.ready);
     cJSON_AddBoolToObject(wa, "need_pin", s.need_pin);
-    cJSON_AddBoolToObject(wa, "have_target", s.have_target);
-    cJSON_AddStringToObject(wa, "target", s.target);
-    cJSON_AddNumberToObject(wa, "mtu", s.mtu);
     cJSON *sy = cJSON_AddObjectToObject(j, "sync");
     cJSON_AddBoolToObject(sy, "running", s.sync_running);
     cJSON_AddNumberToObject(sy, "ok", s.stat_ok); cJSON_AddNumberToObject(sy, "fail", s.stat_fail); cJSON_AddNumberToObject(sy, "skip", s.stat_skip);
@@ -186,12 +180,27 @@ static void add_watch(cJSON *o, const watch_t *w)
     cJSON_AddNumberToObject(o, "serial", w->serial); cJSON_AddNumberToObject(o, "product", w->product);
     if (model) cJSON_AddStringToObject(o, "model", model);
 }
+static void add_link(cJSON *o, const app_link_t *l)
+{
+    cJSON_AddBoolToObject(o, "paired", l != NULL);
+    cJSON_AddBoolToObject(o, "connected", l && l->connected); cJSON_AddBoolToObject(o, "ready", l && l->ready);
+    cJSON_AddBoolToObject(o, "need_pin", l && l->need_pin); cJSON_AddBoolToObject(o, "syncing", l && l->syncing);
+    cJSON_AddBoolToObject(o, "notifications", l && l->notifications); cJSON_AddBoolToObject(o, "can_alert", l && l->can_alert);
+    cJSON_AddStringToObject(o, "buttons", l ? l->buttons : "unknown");
+}
+/* All that are paired, and all that were synced: one that was just added has no serial number yet, one from before this was
+ * recorded no address. */
 static esp_err_t h_watches(httpd_req_t *r)
 {
     watch_t w[WATCHES_MAX]; int n = watches_list(w);
+    app_link_t l[APP_LINKS]; int nl = app_links(l, APP_LINKS); bool listed[APP_LINKS] = { false };
     cJSON *arr = cJSON_CreateArray();
     for (int i = 0; i < n; i++) {
+        int k = 0; while (k < nl && memcmp(l[k].raw, w[i].addr, 6) && (!l[k].serial || l[k].serial != w[i].serial)) k++;
+        if (k < nl) listed[k] = true;
         cJSON *o = cJSON_CreateObject(); add_watch(o, &w[i]); cJSON_AddItemToArray(arr, o);
+        if (k < nl) cJSON_AddStringToObject(o, "address", l[k].addr);
+        add_link(o, k < nl ? &l[k] : NULL);
         cJSON_AddNumberToObject(o, "tz", w[i].tz_min * 60); cJSON_AddNumberToObject(o, "last_sync", w[i].last_sync);
         if (w[i].steps_at) {
             cJSON *s = cJSON_AddObjectToObject(o, "steps");
@@ -201,6 +210,10 @@ static esp_err_t h_watches(httpd_req_t *r)
             cJSON *h = cJSON_AddObjectToObject(o, "heart_rate");
             cJSON_AddNumberToObject(h, "value", w[i].hr); cJSON_AddNumberToObject(h, "at", w[i].hr_at);
         }
+    }
+    for (int k = 0; k < nl; k++) if (!listed[k]) {
+        cJSON *o = cJSON_CreateObject(); cJSON_AddItemToArray(arr, o);
+        cJSON_AddNullToObject(o, "serial"); cJSON_AddStringToObject(o, "address", l[k].addr); add_link(o, &l[k]);
     }
     return send_json(r, arr);
 }
@@ -286,9 +299,24 @@ static esp_err_t h_hook_send(httpd_req_t *r)
 }
 
 /* ------------------------------------------------------------ watch control */
-static esp_err_t h_sync(httpd_req_t *r) { app_command("sync"); return send_ok(r, true, NULL); }
-static esp_err_t h_disc(httpd_req_t *r) { app_disconnect(); return send_ok(r, true, NULL); }
-static esp_err_t h_unbond(httpd_req_t *r) { app_disconnect(); app_unbond(); return send_ok(r, true, NULL); }
+/* These take {"watch": serial} or {"addr": "…"} for one watch; without, they are for all */
+static esp_err_t h_sync(httpd_req_t *r)
+{
+    cJSON *j = read_json(r); uint32_t one = j ? (uint32_t)jnum(j, "watch", 0) : 0; cJSON_Delete(j);
+    char c[24] = "sync"; if (one) snprintf(c, sizeof c, "sync %lu", (unsigned long)one);
+    app_command(c); return send_ok(r, true, NULL);
+}
+static esp_err_t h_disc(httpd_req_t *r)
+{
+    cJSON *j = read_json(r); app_disconnect(j ? jstr(j, "addr") : ""); cJSON_Delete(j);
+    return send_ok(r, true, NULL);
+}
+static esp_err_t h_forget(httpd_req_t *r)
+{
+    cJSON *j = read_json(r); bool ok = j && app_forget(jstr(j, "addr")); cJSON_Delete(j);
+    return send_ok(r, ok, ok ? NULL : "this watch is not paired");
+}
+static esp_err_t h_unbond(httpd_req_t *r) { app_unbond(); return send_ok(r, true, NULL); }
 static esp_err_t h_pin(httpd_req_t *r)
 {
     cJSON *j = read_json(r);
@@ -314,8 +342,8 @@ static esp_err_t h_target(httpd_req_t *r)
 {
     cJSON *j = read_json(r);
     if (!j) return send_ok(r, false, "bad json");
-    bool ok = app_set_target(jstr(j, "addr")); cJSON_Delete(j);
-    return send_ok(r, ok, ok ? NULL : "invalid address");
+    const char *why = app_set_target(jstr(j, "addr")); cJSON_Delete(j);
+    return send_ok(r, !why, why);
 }
 static esp_err_t h_config(httpd_req_t *r)
 {
@@ -337,16 +365,21 @@ static esp_err_t h_time(httpd_req_t *r)
 }
 /* {"id":1,"title":"…","body":"…","yes":"Done","no":"Not yet","reply":"https://…"}: shows it on the watch, and posts the
  * answer to "reply". ok is false when the watch is not there, so that the sender can try another way. */
+/* GET /api/notify[?watch=serial]: for each watch that is connected, or that one, whether it takes notifications, and its last answer */
 static esp_err_t h_notify_get(httpd_req_t *r)
 {
-    app_status_t s; app_get_status(&s);
-    cJSON *j = cJSON_CreateObject(); uint32_t watch, id; char answer[12];
-    if (s.init_done && s.watch_serial) cJSON_AddNumberToObject(j, "watch", s.watch_serial); else cJSON_AddNullToObject(j, "watch");
-    cJSON_AddBoolToObject(j, "connected", s.init_done); cJSON_AddBoolToObject(j, "ready", s.init_done && s.notify_ready);
-    cJSON_AddStringToObject(j, "buttons", s.notify_style); cJSON_AddBoolToObject(j, "can_alert", s.can_alert);
-    if (app_notify_answer(&watch, &id, answer)) {
-        cJSON *a = cJSON_AddObjectToObject(j, "answer");
-        cJSON_AddNumberToObject(a, "watch", watch); cJSON_AddNumberToObject(a, "id", id); cJSON_AddStringToObject(a, "answer", answer);
+    char q[40] = "", v[16] = ""; uint32_t one = 0;
+    if (httpd_req_get_url_query_str(r, q, sizeof q) == ESP_OK && httpd_query_key_value(q, "watch", v, sizeof v) == ESP_OK) one = strtoul(v, NULL, 10);
+    app_link_t l[APP_LINKS]; int n = app_links(l, APP_LINKS);
+    cJSON *j = cJSON_CreateObject(), *arr = cJSON_AddArrayToObject(j, "watches");
+    for (int i = 0; i < n; i++) {
+        if (!l[i].serial || (one && l[i].serial != one)) continue;
+        cJSON *o = cJSON_CreateObject(); uint32_t id; char answer[12]; cJSON_AddItemToArray(arr, o);
+        cJSON_AddNumberToObject(o, "watch", l[i].serial); cJSON_AddBoolToObject(o, "connected", l[i].ready); cJSON_AddBoolToObject(o, "ready", l[i].notifications);
+        cJSON_AddStringToObject(o, "buttons", l[i].buttons); cJSON_AddBoolToObject(o, "can_alert", l[i].can_alert);
+        if (app_notify_answer(l[i].serial, &id, answer)) {
+            cJSON *a = cJSON_AddObjectToObject(o, "answer"); cJSON_AddNumberToObject(a, "id", id); cJSON_AddStringToObject(a, "answer", answer);
+        }
     }
     return send_json(r, j);
 }
@@ -535,6 +568,7 @@ void webui_start(void)
     ROUTE("/api/watch/target", HTTP_POST, h_target);
     ROUTE("/api/watch/disconnect", HTTP_POST, h_disc);
     ROUTE("/api/watch/unbond", HTTP_POST, h_unbond);
+    ROUTE("/api/watch/forget", HTTP_POST, h_forget);
     ROUTE("/api/config", HTTP_POST, h_config);
     ROUTE("/api/time", HTTP_POST, h_time);
     ROUTE("/api/notify", HTTP_GET, h_notify_get);

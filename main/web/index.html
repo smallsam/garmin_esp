@@ -58,6 +58,8 @@ details.watch summary{padding:10px 4px;cursor:pointer}
 details.watch summary:hover{background:var(--chip)}
 details.watch summary .meta{color:var(--mute);font-size:13px;margin-left:6px}
 details.watch table{margin:0 0 8px 18px;width:calc(100% - 18px)}
+.wh{display:flex;justify-content:space-between;align-items:center;gap:10px}.wh .meta{color:var(--mute);font-size:13px}
+.pw{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 0;border-top:1px solid var(--line)}.pw .actions{margin:0}
 .stats{display:flex;gap:28px;flex-wrap:wrap;margin:4px 0 6px}
 .stats b{display:block;font-size:26px;line-height:1.2}
 .stats small{display:block;color:var(--mute)}
@@ -81,7 +83,7 @@ code{font:13px ui-monospace,Menlo,Consolas,monospace}
 <nav id="tabs">
   <button data-t="overview" class="on">Overview</button>
   <button data-t="files">Files</button>
-  <button data-t="watch">Watch</button>
+  <button data-t="watch">Watches</button>
   <button data-t="notifications">Notifications</button>
   <button data-t="webhooks">Webhooks</button>
   <button data-t="wifi">Wi-Fi</button>
@@ -93,7 +95,7 @@ code{font:13px ui-monospace,Menlo,Consolas,monospace}
   <div class="banner" id="apBanner" style="display:none">This device is in setup mode. Open the <a href="#" data-go="wifi">Wi-Fi tab</a> to connect it to your network.</div>
   <div class="card" id="pinCard" style="display:none">
     <h2>Pairing</h2>
-    <div>The watch is showing a 6-digit PIN. Enter it here.</div>
+    <div>The watch you are adding shows a 6-digit PIN. Enter it here.</div>
     <label class="f" for="pin">PIN</label>
     <input type="number" id="pin" inputmode="numeric" placeholder="123456" style="max-width:180px">
     <div class="actions"><button class="btn" id="pinSend">Send PIN</button></div>
@@ -113,18 +115,11 @@ code{font:13px ui-monospace,Menlo,Consolas,monospace}
     <div class="msg" id="oaMsg"></div>
   </div>
   <div class="card">
-    <h2>Watch</h2>
-    <div class="row"><span class="k">Link</span><span id="wLink"></span></div>
-    <div class="row"><span class="k">Address</span><span id="wAddr"></span></div>
-    <div class="row"><span class="k">Last sync</span><span id="wLast"></span></div>
+    <h2>Watches</h2>
+    <div id="health"><div class="sub">No watch yet. <a href="#" data-go="watch">Add one</a>.</div></div>
     <div id="prog" style="display:none"><div class="row"><span class="k" id="pFile"></span><span id="pPct"></span></div><div class="bar"><i id="pBar"></i></div></div>
-    <div class="row"><span class="k">This run</span><span id="wRun"></span></div>
-    <div class="actions"><button class="btn" id="syncBtn">Sync now</button><button class="btn sec" id="discBtn">Reconnect</button></div>
+    <div class="actions"><button class="btn" id="syncBtn">Sync all now</button></div>
     <div class="msg" id="ovMsg"></div>
-  </div>
-  <div class="card">
-    <h2>Steps and heart rate</h2>
-    <div id="health"><div class="sub">Nothing yet. This fills in after a sync.</div></div>
   </div>
   <div class="card">
     <h2>Device</h2>
@@ -149,15 +144,15 @@ code{font:13px ui-monospace,Menlo,Consolas,monospace}
 
 <section id="watch">
   <div class="card">
-    <h2>Paired watch</h2>
-    <div class="row"><span class="k">Address</span><span id="tAddr">none</span></div>
-    <div class="actions"><button class="btn danger" id="unbondBtn">Forget bond</button><button class="btn danger" id="clearTarget">Clear watch</button></div>
+    <h2>Your watches</h2>
+    <div class="sub">All of them stay connected while they are near, and are synced in turn. There is room for three.</div>
+    <div id="paired"></div>
     <div class="msg" id="tMsg"></div>
   </div>
   <div class="card">
-    <h2>Nearby Garmin devices</h2>
+    <h2>Add a watch</h2>
     <div class="sub" style="margin-bottom:6px">Put the watch in pairing mode, tap it here, then enter the PIN it shows.</div>
-    <div class="list" id="nearList"><div class="meta">Scanning…</div></div>
+    <div class="list" id="nearList"><div class="meta">Searching…</div></div>
   </div>
 </section>
 
@@ -166,7 +161,7 @@ code{font:13px ui-monospace,Menlo,Consolas,monospace}
     <h2>Send a test</h2>
     <label class="f" for="nWatch">Watch</label><select id="nWatch"></select>
     <div class="row"><span class="k">State</span><span id="nReady"></span></div>
-    <div class="sub" id="nHelp" style="display:none">The watch has not asked for notifications. Turn on phone notifications in the watch's settings, then press Reconnect on the Overview tab.</div>
+    <div class="sub" id="nHelp" style="display:none">The watch has not asked for notifications. Turn on phone notifications in the watch's settings, then press Reconnect on the Watches tab.</div>
     <label class="f" for="nTitle">Title</label><input type="text" id="nTitle" maxlength="63" value="Feed the chickens">
     <label class="f" for="nBody">Message</label><input type="text" id="nBody" maxlength="199" value="Have you done this?">
     <div class="two"><div><label class="f" for="nYes">First button</label><input type="text" id="nYes" maxlength="15" value="Done"></div>
@@ -185,16 +180,16 @@ code{font:13px ui-monospace,Menlo,Consolas,monospace}
       <tr><td><code>body</code></td><td>The message. Up to 199 bytes.</td></tr>
       <tr><td><code>id</code></td><td>A number you choose. Sending the same one again to the same watch replaces the message.</td></tr>
       <tr><td><code>yes</code>, <code>no</code></td><td>Button labels, up to 15 bytes each. Leave both out for a message without buttons.</td></tr>
-      <tr><td><code>alert</code></td><td><code>true</code> makes the watch sound and vibrate for 3 seconds. Without it, the watch's own notification settings decide. <code>GET /api/notify</code> shows as <code>can_alert</code> whether yours can do this.</td></tr>
+      <tr><td><code>alert</code></td><td><code>true</code> makes the watch sound and vibrate for 3 seconds. Without it, the watch's own notification settings decide. <code>GET /api/notify</code> shows as <code>can_alert</code> whether a watch can do this.</td></tr>
       <tr><td><code>reply</code></td><td>Address the answer is posted to. Up to 199 bytes.</td></tr>
     </table>
     <p class="sub">Accented letters and emoji take more than one byte.</p>
     <h3>Response</h3>
-    <p><code>{"ok":true}</code> means it is on its way to the watch. <code>{"ok":false,"msg":"…"}</code> means it was not sent, for example because that watch is not the one connected right now, so you can try another way. The device is connected to one watch at a time.</p>
+    <p><code>{"ok":true}</code> means it is on its way to the watch. <code>{"ok":false,"msg":"…"}</code> means it was not sent, for example because that watch is out of range, so you can try another way.</p>
     <h3>Answer</h3>
     <p>When a button is pressed, this is posted to <code>reply</code>, and tried again for about a minute if that fails:</p>
     <pre>{"id": 1, "watch": 1234567890, "answer": "yes"}</pre>
-    <p>The answer is <code>yes</code>, <code>no</code> or <code>dismissed</code>. <code>GET /api/notify</code> also shows the last one.</p>
+    <p>The answer is <code>yes</code>, <code>no</code> or <code>dismissed</code>. <code>GET /api/notify</code> also shows the last one of each watch.</p>
     <h3>Take a message away</h3>
     <pre id="nDel"></pre>
     <h3>Buttons</h3>
@@ -293,22 +288,18 @@ let S=null, tabChosen=false, autoTime=false;
 
 function show(t){document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t));
  document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
- if(t==='files')loadFiles(); if(t==='overview')loadHealth(); if(t==='webhooks')loadHooks(true); if(t==='notifications')loadNotify(); if(t==='watch')loadNear(); if(t==='wifi')loadNets(false); if(t==='settings'){loadProxy(true);loadUpdate()} location.hash=t}
+ if(t==='files')loadFiles(); if(t==='overview')loadHealth(); if(t==='webhooks')loadHooks(true); if(t==='notifications')loadNotify(); if(t==='watch'){loadPaired();loadNear()} if(t==='wifi')loadNets(false); if(t==='settings'){loadProxy(true);loadUpdate()} location.hash=t}
 $('tabs').onclick=e=>{if(e.target.dataset.t){tabChosen=true;show(e.target.dataset.t)}};
 document.addEventListener('click',e=>{if(e.target.dataset.go){e.preventDefault();tabChosen=true;show(e.target.dataset.go)}});
 
 function render(s){
  if(!s.time.set&&!autoTime){autoTime=true;post('/api/time',{unix:Math.floor(Date.now()/1000),tz:-new Date().getTimezoneOffset()*60}).catch(()=>{})}
- S=s; const w=s.watch, y=s.sync, f=s.wifi;
+ S=s; const w=s.watches, y=s.sync, f=s.wifi;
  $('hdr').textContent=(f.state==='connected'?f.ip:(f.ap?f.ap_ssid+' (setup mode)':'offline'))+' · fw '+s.fw;
  $('apBanner').style.display=f.state!=='connected'?'block':'none';
  $('pinCard').style.display=w.need_pin?'block':'none';
- $('wLink').innerHTML=!w.have_target?chip('no watch selected','warn'):w.ready?chip('connected','ok'):w.connected?chip('connecting…','warn'):chip('searching','warn');
- $('wAddr').textContent=w.target||'—';
- $('wLast').textContent=y.last?fmtT(y.last,s.time.tz):'—';
  $('prog').style.display=y.file?'block':'none';
  if(y.file){$('pFile').textContent=y.file;const p=y.size?Math.round(100*y.off/y.size):0;$('pPct').textContent=p+'% ('+fmtB(y.off)+' / '+fmtB(y.size)+')';$('pBar').style.width=p+'%'}
- $('wRun').textContent=y.running?'syncing…':`${y.ok} new, ${y.skip} already stored, ${y.fail} failed`;
  $('syncBtn').disabled=!w.ready||y.running;
  $('dNet').innerHTML=f.state==='connected'?`${f.ssid} · ${f.ip} · ${f.rssi} dBm`:chip(f.state,f.state==='connecting'?'warn':'bad');
  $('dStore').textContent=fmtB(s.storage.used)+' of '+fmtB(s.storage.total);
@@ -317,7 +308,6 @@ function render(s){
  $('dClock').textContent=fmtT(s.time.unix,s.time.tz);
  $('sClock').textContent=fmtT(s.time.unix,s.time.tz);
  $('dUp').textContent=Math.floor(s.uptime/3600)+'h '+Math.floor(s.uptime/60)%60+'m · '+s.fw;
- $('tAddr').textContent=w.target||'none';
  $('wState').innerHTML=chip(f.state,f.state==='connected'?'ok':f.state==='failed'?'bad':'warn')+(f.state==='failed'&&f.reason?` <span class="meta">reason ${f.reason}${f.reason===15||f.reason===2?' – wrong password?':''}</span>`:'');
  $('wSsid').textContent=f.ssid||'—'; $('wIp').textContent=f.ip||'—';
  $('wAp').innerHTML=f.ap?chip(f.ap_ssid+' · '+f.ap_clients+' client(s)','warn'):chip('off');
@@ -337,7 +327,6 @@ $('oaSend').onclick=async()=>{const r=await post('/api/oauth',{result:$('oaRes')
 async function poll(){try{render(await api('/api/status'))}catch(e){$('hdr').textContent='device unreachable – retrying…'}setTimeout(poll,connecting?1500:2500)}
 
 $('syncBtn').onclick=async()=>{await post('/api/sync');setMsg('ovMsg','Sync requested.')};
-$('discBtn').onclick=async()=>{await post('/api/watch/disconnect');setMsg('ovMsg','Reconnecting…')};
 $('pinSend').onclick=async()=>{const v=$('pin').value;if(!v)return;const r=await post('/api/pin',{pin:+v});setMsg('pinMsg',r.ok?'PIN sent.':r.msg,r.ok?'ok':'bad')};
 
 const MODELS={2691:'Forerunner 935',2833:'Forerunner 935',3869:'Forerunner 55',4033:'Forerunner 55'}; /* Garmin product numbers; the second of each is the Asian edition */
@@ -358,12 +347,23 @@ $('fDelAll').onclick=async()=>{if(confirm('Delete ALL stored files from the devi
 
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const title=w=>`${w.model||MODELS[w.product]||'Garmin product '+w.product} · ${w.serial}`;
+const name=w=>w.model||MODELS[w.product]||(w.product?'Garmin product '+w.product:'New watch');
+const state=w=>w.syncing?chip('syncing…','ok'):w.ready?chip('connected','ok'):w.need_pin?chip('waits for the PIN','warn'):w.connected?chip('connecting…','warn'):w.paired?chip('not in range'):chip('not paired');
+async function loadPaired(){
+ try{const l=await api('/api/watches');
+  const html=l.map(w=>`<div class="pw"><div><b>${esc(name(w))}</b> ${state(w)}<div class="sub">${[w.serial&&'Serial '+w.serial,w.address].filter(Boolean).join(' · ')}</div></div><div class="actions">${w.connected?`<button class="btn sec" data-rc="${w.address}">Reconnect</button>`:''}${w.paired?`<button class="btn danger" data-fg="${w.address}" data-n="${esc(name(w))}">Forget</button>`:''}</div></div>`).join('')||'<div class="sub" style="margin-top:8px">None yet.</div>';
+  if($('paired').innerHTML!==html)$('paired').innerHTML=html}catch(e){}}
+setInterval(()=>{if($('watch').classList.contains('on'))loadPaired()},3000);
+$('paired').onclick=async e=>{const d=e.target.dataset;
+ if(d.rc){await post('/api/watch/disconnect',{addr:d.rc});setMsg('tMsg','Reconnecting…')}
+ if(d.fg&&confirm('Forget '+d.n+'? It is not synced any more, and has to be paired again to come back. Files that are stored stay.')){const r=await post('/api/watch/forget',{addr:d.fg});setMsg('tMsg',r.ok?'Removed.':r.msg,r.ok?'ok':'bad');loadPaired()}};
+const when=(u,tz,now)=>{const t=fmtT(u,tz);return t.slice(0,10)===fmtT(now,tz).slice(0,10)?t.slice(11,16):t.slice(0,16)};
 async function loadHealth(){
  try{const l=await api('/api/watches');if(!l.length)return;
   const now=S&&S.time.set?S.time.unix:Date.now()/1000;
   $('health').innerHTML=l.map(w=>{const s=w.steps,h=w.heart_rate,off=s?Math.floor((now+w.tz)/86400)-s.day:0;
    const day=s?(off===0?'today':off===1?'yesterday':new Date(s.day*864e5).toISOString().slice(0,10)):'';
-   return `<div class="wst"><b>${esc(title(w))}</b><div class="stats"><div><b>${s?s.value.toLocaleString():'—'}</b>steps ${day}<small>${s?'as of '+fmtT(s.at,w.tz).slice(0,16):'none recorded'}</small></div><div><b>${h?h.value:'—'}</b>bpm<small>${h?'measured '+fmtT(h.at,w.tz).slice(0,16):'none recorded'}</small></div></div><div class="sub">Last sync ${w.last_sync?fmtT(w.last_sync,w.tz).slice(0,16):'not known'}</div></div>`}).join('');
+   return `<div class="wst"><div class="wh"><div><b>${esc(name(w))}${l.filter(x=>name(x)===name(w)).length>1?' · '+w.serial:''}</b><div class="meta">${w.last_sync?'Synced '+when(w.last_sync,w.tz,now):'Not synced yet'}</div></div>${state(w)}</div>${s||h?`<div class="stats"><div><b>${s?s.value.toLocaleString():'—'}</b>steps ${day}<small>${s?'as of '+when(s.at,w.tz,now):'none recorded'}</small></div><div><b>${h?h.value:'—'}</b>bpm<small>${h?'measured '+when(h.at,w.tz,now):'none recorded'}</small></div></div>`:''}</div>`}).join('');
  }catch(e){}}
 setInterval(()=>{if($('overview').classList.contains('on'))loadHealth()},10000);
 
@@ -380,14 +380,14 @@ $('nCurl').textContent=`curl -X POST ${location.origin}/api/notify \\
 $('nDel').textContent=`curl -X DELETE '${location.origin}/api/notify?watch=${w}&id=1'`}
 $('nWatch').onchange=()=>{nDocs();loadNotify()};
 async function loadNotify(){
- try{const n=await api('/api/notify'),l=await api('/api/watches');
-  if(n.watch&&!l.some(w=>w.serial===n.watch))l.push({serial:n.watch,model:'Watch'});
-  const html='<option value="">Choose a watch</option>'+l.map(w=>`<option value="${w.serial}">${esc(title(w))}${w.serial===n.watch?' (connected)':''}</option>`).join('');
+ try{const on=(await api('/api/notify')).watches,l=(await api('/api/watches')).filter(w=>w.serial);
+  const html='<option value="">Choose a watch</option>'+l.map(w=>`<option value="${w.serial}">${esc(title(w))}${w.ready?' (connected)':''}</option>`).join('');
   if(html!==nList){const v=$('nWatch').value;$('nWatch').innerHTML=nList=html;$('nWatch').value=l.some(w=>w.serial==v)?v:'';nDocs()}
-  const w=+$('nWatch').value,here=w&&w===n.watch,ready=here&&n.ready;
+  const w=+$('nWatch').value,n=on.find(x=>x.watch===w),here=n&&n.connected,ready=here&&n.ready;
   $('nReady').innerHTML=!w?chip('choose a watch','warn'):ready?chip('ready','ok'):chip(here?'not accepting notifications':'not connected','warn');
   $('nHelp').style.display=here&&!ready?'block':'none'; $('nSend').disabled=!ready; $('nAlert').disabled=ready&&!n.can_alert;
-  if(nId&&n.answer&&n.answer.id===nId&&n.answer.watch===nFor){const a=n.answer.answer;
+  const sent=on.find(x=>x.watch===nFor);
+  if(nId&&sent&&sent.answer&&sent.answer.id===nId){const a=sent.answer.answer;
    setMsg('nMsg','Answer from the watch: '+(a==='yes'?$('nYes').value||a:a==='no'?$('nNo').value||a:a),'ok');nId=0;$('nRemove').disabled=true}
  }catch(e){}}
 setInterval(()=>{if($('notifications').classList.contains('on'))loadNotify()},2000);
@@ -443,10 +443,9 @@ async function loadNear(){
   $('nearList').innerHTML=l.length?l.map(d=>`<div class="item" data-addr="${d.addr}"><span>${d.name||'Garmin device'}<div class="meta">${d.addr}</div></span><span class="meta">${d.rssi} dBm</span></div>`).join(''):'<div class="meta">No Garmin devices seen. Make sure Bluetooth is on and the watch is awake.</div>';
  }catch(e){}}
 $('nearList').onclick=async e=>{const it=e.target.closest('.item');if(!it)return;
- if(confirm('Use '+it.dataset.addr+' as the watch?')){const r=await post('/api/watch/target',{addr:it.dataset.addr});setMsg('tMsg',r.ok?'Watch selected. If it asks for a PIN, enter it on the Overview tab.':r.msg,r.ok?'ok':'bad');if(r.ok)show('overview')}};
+ const r=await post('/api/watch/target',{addr:it.dataset.addr});setMsg('tMsg',r.ok?'Connecting. If the watch shows a PIN, enter it on the Overview tab.':r.msg,r.ok?'ok':'bad');if(r.ok){loadPaired();setTimeout(()=>show('overview'),1500)}};
 setInterval(()=>{if($('watch').classList.contains('on'))loadNear()},4000);
-$('unbondBtn').onclick=async()=>{if(confirm('Forget the Bluetooth bond? The watch will ask for a PIN again.')){await post('/api/watch/unbond');setMsg('tMsg','Bond removed.','ok')}};
-$('clearTarget').onclick=async()=>{if(confirm('Stop connecting to this watch?')){await post('/api/watch/target',{addr:''});setMsg('tMsg','Cleared.','ok')}};
+
 
 function drawNets(l){$('apList').innerHTML=l.length?l.map(n=>`<div class="item" data-ssid="${n.ssid.replace(/"/g,'&quot;')}"><span>${n.ssid.replace(/</g,'&lt;')}</span><span class="meta">${n.secure?'🔒 ':''}${n.rssi} dBm</span></div>`).join(''):'<div class="meta">No networks found yet.</div>'}
 let scanTimer=null;

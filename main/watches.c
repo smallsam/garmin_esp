@@ -36,6 +36,17 @@ bool watches_get(uint32_t serial, watch_t *out)
     UNLOCK();
     return ok;
 }
+static void store(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("watches", NVS_READWRITE, &h) == ESP_OK) { nvs_set_blob(h, "v1", all, sizeof all); nvs_commit(h); nvs_close(h); }
+}
+void watches_forget(const uint8_t addr[6])
+{
+    LOCK();
+    for (int i = 0; i < WATCHES_MAX; i++) if (all[i].serial && !memcmp(all[i].addr, addr, 6)) { memset(&all[i], 0, sizeof all[i]); store(); }
+    UNLOCK();
+}
 void watches_put(const watch_t *w)
 {
     if (!w->serial) return;
@@ -46,7 +57,6 @@ void watches_put(const watch_t *w)
     if (slot < 0) { slot = 0; for (int i = 1; i < WATCHES_MAX; i++) if (all[i].last_sync < all[slot].last_sync) slot = i; }
     bool changed = memcmp(&all[slot], w, sizeof *w);
     all[slot] = *w;
-    nvs_handle_t h;
-    if (changed && nvs_open("watches", NVS_READWRITE, &h) == ESP_OK) { nvs_set_blob(h, "v1", all, sizeof all); nvs_commit(h); nvs_close(h); }
+    if (changed) store();
     UNLOCK();
 }
