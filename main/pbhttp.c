@@ -68,7 +68,7 @@ static void wfield_bytes(wbuf_t *b, int field, const void *p, size_t n) { wtag(b
 /* ---------------------------------------------------------------- request model */
 typedef struct {
     bool raw;
-    uint16_t req;
+    uint32_t watch; uint16_t req;
     char *url;
     int method;                   /* proto enum: 1 GET .. 6 HEAD */
     cJSON *headers;               /* object */
@@ -236,13 +236,13 @@ static void http_task(void *arg)
     size_t len = 0;
     uint8_t *out = h->raw ? build_raw_response(h, status, http_status, &r, &len) : build_web_response(h, status, http_status, &r, &len);
     printf("PBHTTP response req=%u status=%d http=%d %u bytes\n", h->req, status, http_status, (unsigned)len);
-    if (out) gfdi_send_pb_response(h->req, out, len);
+    if (out) gfdi_send_pb_response(h->watch, h->req, out, len);
     free(r.d); cJSON_Delete(r.hdrs); hreq_free(h);
     vTaskDelete(NULL);
 }
 
 /* ---------------------------------------------------------------- OAuth */
-static struct { bool pending; uint16_t req; char app[48]; char url[900]; char keys[4][24]; int nkeys; uint8_t uuid[32]; size_t uuid_len; int64_t ms; } oa;
+static struct { bool pending; uint32_t watch; uint16_t req; char app[48]; char url[900]; char keys[4][24]; int nkeys; uint8_t uuid[32]; size_t uuid_len; int64_t ms; } oa;
 
 static void urlenc(wbuf_t *b, const char *s)
 {
@@ -264,7 +264,7 @@ static void urldec(char *s)
     *o = 0;
 }
 
-static void oauth_request(uint16_t req, const uint8_t *d, size_t n)
+static void oauth_request(uint32_t watch, uint16_t req, const uint8_t *d, size_t n)
 {
     pbr_t r = { d, d + n }; uint32_t f; int wt; uint64_t v; const uint8_t *p; size_t pl;
     char url[300] = ""; cJSON *params = NULL, *keys = NULL;
@@ -295,7 +295,7 @@ static void oauth_request(uint16_t req, const uint8_t *d, size_t n)
     else if (cJSON_IsObject(keys)) { for (const cJSON *c = keys->child; c && oa.nkeys < 4; c = c->next) strlcpy(oa.keys[oa.nkeys++], c->string, 24); }
     if (!oa.nkeys) strcpy(oa.keys[oa.nkeys++], "code");
     cJSON_Delete(params); cJSON_Delete(keys);
-    oa.req = req; oa.ms = esp_timer_get_time() / 1000; oa.pending = true;
+    oa.watch = watch; oa.req = req; oa.ms = esp_timer_get_time() / 1000; oa.pending = true;
     printf("OAUTH_REQUEST req=%u app=%s keys=%d first=%s url=%s\n", req, oa.app, oa.nkeys, oa.keys[0], oa.url);
 }
 
@@ -335,12 +335,12 @@ bool pbhttp_oauth_submit(const char *pasted, char *err, size_t el)
     wbuf_t hs = { 0 }; wfield_bytes(&hs, 8, resp.d, resp.n); free(resp.d);          /* HttpService.connect_iq_oauth_response */
     size_t len; uint8_t *out = wrap_smart(&hs, &len);
     printf("OAUTH_RESPONSE req=%u %u bytes\n", oa.req, (unsigned)len);
-    gfdi_send_pb_response(oa.req, out, len);
+    gfdi_send_pb_response(oa.watch, oa.req, out, len);
     oa.pending = false;
     return true;
 }
 
-void pbhttp_handle(uint16_t req, const uint8_t *smart, size_t len)
+void pbhttp_handle(uint32_t watch, uint16_t req, const uint8_t *smart, size_t len)
 {
     pbr_t r = { smart, smart + len }; uint32_t f; int wt; uint64_t v; const uint8_t *p; size_t pl;
     while (pb_next(&r, &f, &wt, &v, &p, &pl)) {
@@ -350,11 +350,12 @@ void pbhttp_handle(uint16_t req, const uint8_t *smart, size_t len)
             hreq_t *h = NULL;
             if (hf == 1) h = parse_web(req, hp, hl);
             else if (hf == 5) h = parse_raw(req, hp, hl);
-            else if (hf == 7) { oauth_request(req, hp, hl); return; }
+            else if (hf == 7) { oauth_request(watch, req, hp, hl); return; }
             else if (hf == 9) { printf("OAUTH_COMPLETE_REQUEST req=%u %u bytes\n", req, (unsigned)hl); continue; }
             else if (hf == 11) { printf("PBHTTP showURL ignored\n"); continue; }
             else continue;
             if (!h) { printf("PBHTTP bad request\n"); return; }
+            h->watch = watch;
             printf("PBHTTP req=%u %s method=%d url=%s hdrs=%d body=%u max=%u\n", req, h->raw ? "raw" : "web", h->method, h->url, cJSON_GetArraySize(h->headers), (unsigned)h->body_len, (unsigned)h->max_len);
             if (xTaskCreate(http_task, "http", 10240, h, 4, NULL) != pdPASS) { printf("PBHTTP no memory for task\n"); hreq_free(h); }
             return;
@@ -430,5 +431,5 @@ void pbhttp_selftest(const char *url, bool post)
     wfield_var(&wr, 5, 8192); wfield_var(&wr, 8, 0);
     wbuf_t hs = { 0 }; wfield_bytes(&hs, 1, wr.d, wr.n); free(wr.d);
     wbuf_t sm = { 0 }; wfield_bytes(&sm, 2, hs.d, hs.n); free(hs.d);
-    pbhttp_handle(0xFF01, sm.d, sm.n); free(sm.d);
+    pbhttp_handle(0, 0xFF01, sm.d, sm.n); free(sm.d);
 }

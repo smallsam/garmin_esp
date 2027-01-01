@@ -33,9 +33,9 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # Memory. TLS buffers only exist while there is something in them (they were 16 KB + 4 KB all the time)
 CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
 CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE=n
-# One watch at a time; one spare
-CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2
-CONFIG_BTDM_CTRL_BLE_MAX_CONN=2
+# As many as there are links in main.c; each watch stays connected
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=3
+CONFIG_BTDM_CTRL_BLE_MAX_CONN=3
 CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=12
 # The memory for code that must not wait for flash was full to the last byte
 CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y

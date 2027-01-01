@@ -133,7 +133,7 @@ static void restart(void)
     set_state(OTA_RESTARTING);
     app_status_t a;
     for (int i = 0; i < 300; i++) { app_get_status(&a); if (!a.sync_running) break; vTaskDelay(pdMS_TO_TICKS(1000)); }
-    app_disconnect();                              /* drops a half-written activity file, if any */
+    app_disconnect("");                              /* drops a half-written activity file, if any */
     vTaskDelay(pdMS_TO_TICKS(3000));               /* also lets the web UI see the state */
     esp_restart();
 }

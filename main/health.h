@@ -17,7 +17,8 @@ typedef struct {
     uint32_t walk, run;     /* steps on that day */
     uint32_t hr_at;         /* unix, 0 = none known */
     uint8_t hr;
-    uint32_t live;          /* all steps on that day as the watch itself counted them at steps_at, 0 = not asked. New fields go at the end: see watches_load */
+    uint32_t live;          /* all steps on that day as the watch itself counted them at steps_at, 0 = not asked */
+    uint8_t addr[6];        /* of its Bluetooth, 0 = not known. New fields go at the end: see watches_load */
 } watch_t;
 
 typedef struct { int hr, steps; } health_found_t;
