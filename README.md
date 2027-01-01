@@ -181,6 +181,7 @@ Commands can be typed at the console (460800 baud), or sent over Wi-Fi (see [Deb
 | `unbond`, `disc` | Clear bonds, disconnect |
 | `target ADDR`, `near` | Set the watch address, list nearby BLE devices |
 | `sync`, `status` | Start a sync, show link status |
+| `mem` | Free memory, and what each task has never used of its stack |
 | `ls`, `get NAME OFF LEN`, `dump NAME`, `rm NAME\|all` | Inspect and manage stored files |
 | `ota check`, `ota install` | Look for a firmware release, install it |
 | `ota install TAG` | Install the release with that tag, also an older one or a prerelease |

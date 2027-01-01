@@ -32,6 +32,7 @@
 #include "notify.h"
 #include "ota.h"
 #include "netlog.h"
+#include "esp_heap_caps.h"
 #include "watches.h"
 #include "webhook.h"
 
@@ -885,12 +886,48 @@ static void handle_cmd(char *line)
     else if (!strcmp(line, "status")) printf("STATUS conn=%d mtu=%u gfdi=%d init=%d sync=%d heap=%lu\n", conn_h != BLE_HS_CONN_HANDLE_NONE, mtu, gfdi_handle, init_done, sync_running, (unsigned long)esp_get_free_heap_size());
 }
 
+/* ---------------------------------------------------------------- staying up
+ * Nobody is there to press a button. What is known to recover by itself is left alone; this is for what does not. */
+#define GUARD_TICK_S 60
+#define STUCK_S      (15 * 60)          /* the GFDI task has not come round */
+#define LOW_HEAP     (14 * 1024)        /* not enough to do anything with; normally there is four times that */
+#define LOW_HEAP_S   (15 * 60)
+#define OFFLINE_S    (6 * 3600)         /* the Wi-Fi manager retries every 30 s, so by then it is not that */
+static volatile int64_t gfdi_alive_ms;
+static void guard_cb(void *arg)
+{
+    static int low_s, offline_s;
+    wifi_info_t w; wifi_mgr_info(&w);
+    low_s = esp_get_free_heap_size() < LOW_HEAP ? low_s + GUARD_TICK_S : 0;
+    offline_s = w.saved && w.sta != WIFI_ST_CONNECTED && !w.ap_clients ? offline_s + GUARD_TICK_S : 0;
+    const char *why = now_ms() - gfdi_alive_ms > STUCK_S * 1000LL ? "sync task stuck" : low_s >= LOW_HEAP_S ? "out of memory" : offline_s >= OFFLINE_S ? "no Wi-Fi" : NULL;
+    if (!why) return;
+    printf("GUARD restart: %s, heap=%lu\n", why, (unsigned long)esp_get_free_heap_size());
+    esp_restart();
+}
+static void guard_start(void)
+{
+    gfdi_alive_ms = now_ms();
+    esp_timer_handle_t t; esp_timer_create_args_t a = { .callback = guard_cb, .name = "guard" };
+    ESP_ERROR_CHECK(esp_timer_create(&a, &t)); ESP_ERROR_CHECK(esp_timer_start_periodic(t, GUARD_TICK_S * 1000000LL));
+}
+static void print_mem(void)
+{
+    printf("MEM free=%lu lowest=%lu block=%u\n", (unsigned long)esp_get_free_heap_size(), (unsigned long)esp_get_minimum_free_heap_size(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    static const char *const names[] = { "gfdi", "cmd", "httpd", "nimble_host", "hook", "http", "answer", "ota", "wifi", "tiT", "sys_evt", "esp_timer" };
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        TaskHandle_t t = xTaskGetHandle(names[i]);      /* hook, http, answer and ota only exist while they work */
+        if (t) printf("TASK %s stack never used: %u\n", names[i], (unsigned)uxTaskGetStackHighWaterMark(t));
+    }
+}
+
 static void gfdi_task(void *arg)
 {
     static ev_t ev;
     learn_stored();
     gfdi_decoder_init(&decoder, dec_buf, dec_tmp, sizeof dec_buf, on_frame, NULL);
     for (;;) {
+        gfdi_alive_ms = now_ms();
         if (ring_until && now_ms() >= ring_until) send_ring(false);
         if (xQueueReceive(evq, &ev, pdMS_TO_TICKS(500)) != pdTRUE) {
             if (conn_h == BLE_HS_CONN_HANDLE_NONE && now_ms() - last_rescan_ms > 15000) rescan();
@@ -1082,6 +1119,7 @@ static void run_line(char *line)
     else if (!strcmp(line, "disc") && conn_h != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(conn_h, BLE_ERR_REM_USER_CONN_TERM);
     else if (!strncmp(line, "pbtest ", 7)) { char u[200]; sscanf(line + 7, "%199s", u); pbhttp_selftest(u, strstr(line, " post") != NULL); }
     else if (!strncmp(line, "oauthtest ", 10)) { char e[80]; printf("oauthtest %s\n", pbhttp_oauth_submit(line + 10, e, sizeof e) ? "sent" : e); }
+    else if (!strcmp(line, "mem")) print_mem();
     else if (!strcmp(line, "near")) { app_near_t n[8]; int c = app_nearby(n, 8); for (int i = 0; i < c; i++) printf("NEAR %s '%s' rssi=%d age=%us\n", n[i].addr, n[i].name, n[i].rssi, (unsigned)n[i].age_s); printf("NEAR_DONE %d disc_events=%lu\n", c, (unsigned long)disc_count); }
     else if (!strncmp(line, "target ", 7)) printf("target %s\n", app_set_target(line + 7) ? "ok" : "invalid");
     else if (!strncmp(line, "wifi ", 5)) wifi_mgr_serial(line + 5);
@@ -1222,6 +1260,7 @@ void app_main(void)
     wifi_mgr_start();
     ota_start();
     webui_start();
+    guard_start();
     xTaskCreate(gfdi_task, "gfdi", 8192, NULL, 5, NULL);
     xTaskCreate(cmd_task, "cmd", 4096, NULL, 5, NULL);
 }

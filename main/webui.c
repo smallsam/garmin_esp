@@ -17,6 +17,7 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "esp_spiffs.h"
 #include "esp_timer.h"
 #include "cJSON.h"
@@ -94,7 +95,7 @@ static esp_err_t h_status(httpd_req_t *r)
     cJSON *j = cJSON_CreateObject();
     cJSON_AddStringToObject(j, "fw", ota_running_version());
     cJSON_AddNumberToObject(j, "uptime", esp_timer_get_time() / 1000000);
-    cJSON_AddNumberToObject(j, "heap", esp_get_free_heap_size()); cJSON_AddNumberToObject(j, "heap_min", esp_get_minimum_free_heap_size());
+    cJSON_AddNumberToObject(j, "heap", esp_get_free_heap_size()); cJSON_AddNumberToObject(j, "heap_min", esp_get_minimum_free_heap_size()); cJSON_AddNumberToObject(j, "heap_block", heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     cJSON *wa = cJSON_AddObjectToObject(j, "watch");
     cJSON_AddBoolToObject(wa, "connected", s.ble_connected);
     cJSON_AddBoolToObject(wa, "ready", s.gfdi_ready && s.init_done);
@@ -514,7 +515,7 @@ static esp_err_t h_oauth_post(httpd_req_t *r)
 void webui_start(void)
 {
     httpd_config_t c = HTTPD_DEFAULT_CONFIG();
-    c.max_uri_handlers = 36; c.stack_size = 9216; c.lru_purge_enable = true; c.max_open_sockets = 7;
+    c.max_uri_handlers = 36; c.stack_size = 9216; c.lru_purge_enable = true; c.max_open_sockets = 4;      /* each can hold 6 KB of what is being sent */
     c.uri_match_fn = httpd_uri_match_wildcard;
     httpd_handle_t srv;
     if (httpd_start(&srv, &c) != ESP_OK) { printf("WEB_FAIL\n"); return; }

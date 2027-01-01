@@ -122,7 +122,7 @@ static void add(const item_t *n)
         if (qn == QMAX) { take_out(0); dropped++; }
         q[qn] = *n; due[qn] = 0; qn++;
     }
-    save();
+    if (n->what != Q_STATE) save();     /* there is a new one with every sync: not worth wearing out the flash for */
     UNLOCK();
 }
 
@@ -364,7 +364,7 @@ static void deliver_due(void)
                 if (++q[i].tries >= TRIES) { take_out(i); dropped++; }
                 if (http == NO_CONNECTION || http == 408 || http == 429 || http >= 500) hold(kind_of(&it), which, uptime() + wait);
             }
-            save();
+            if (it.what != Q_STATE) save();
         }
         UNLOCK();
     }

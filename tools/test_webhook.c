@@ -137,7 +137,8 @@ int main(int argc, char **argv)
     other.walk = 1; hook_state(B); w.steps_at += 60; watches_put(&w); hook_state(A);
     check("a newer state replaces the one that waits", waiting() == 4);
     check("only what is new is tried before its time", tick() == 1 && tick() == 0 && waiting() == 4);
-    hook_init(); check("the queue is there after a restart", waiting() == 4);
+    hook_init(); check("files are there after a restart, states come again with the next sync", waiting() == 2);
+    hook_state(A); hook_state(B);
     status_now = 200; clock_s += 10; hook_set(HOOK_FILES, 0, &own); int n = tick();
     check("all delivered in the end", n == 4 && waiting() == 0 && given_up() == 0);
     hook_file(A, act[0]); tick(); check("a file keeps its id", !strcmp(last_id, id1));

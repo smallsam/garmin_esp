@@ -9,7 +9,7 @@ void pbhttp_answer(const char *url, uint32_t watch, uint32_t id, const char *ans
 void pbhttp_load(void);
 /* One outgoing request at a time: there is no memory for two TLS sessions. */
 #include <stdbool.h>
-/* Hold off web requests while something else (OTA) needs the memory for a TLS session. */
+/* For a TLS session: waits for its turn, and until there is enough memory. False if that takes longer than timeout_ms. */
 bool pbhttp_net_lock(uint32_t timeout_ms);
 void pbhttp_net_unlock(void);
 void pbhttp_selftest(const char *url, bool post);

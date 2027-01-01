@@ -141,7 +141,7 @@ static void ota_task(void *arg)
 {
     job_t job = (job_t)(intptr_t)arg;
     bool ok = pbhttp_net_lock(35000), done = false;     /* one TLS session at a time: there is not enough heap for two */
-    if (!ok) fail("Busy with a web request from the watch");
+    if (!ok) fail("Busy, or too little free memory. It is tried again later.");
     else if (job == JOB_TAG) {
         set_state(OTA_DOWNLOADING);
         ok = done = install(want_tag);
