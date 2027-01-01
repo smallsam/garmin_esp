@@ -31,6 +31,7 @@
 #include "pbhttp.h"
 #include "notify.h"
 #include "ota.h"
+#include "netlog.h"
 #include "watches.h"
 #include "webhook.h"
 
@@ -62,6 +63,7 @@ static bool cfg_archive = false;     /* mark files archived on the watch after a
 static bool cfg_auto_dump = true;    /* dump new files over serial as base64 */
 static bool cfg_legacy = false;      /* accept/decline on the watch, if it does not show named buttons */
 static bool cfg_auto_update = true;  /* install compatible firmware releases unattended */
+static bool cfg_net_debug = false;   /* log and console over Wi-Fi: there is no login */
 static bool cfg_health = true;       /* pull monitoring files for steps and heart rate */
 #define MONITOR_KEEP 100              /* of those, how many stay stored */
 static bool cfg_all_types = false;   /* also pull sleep and the like; monitoring files go by cfg_health alone */
@@ -80,6 +82,7 @@ static void cfg_load(void)
     if (nvs_get_u8(h, "legacy", &v) == ESP_OK) cfg_legacy = v;
     if (nvs_get_u8(h, "autoupdate", &v) == ESP_OK) cfg_auto_update = v;
     if (nvs_get_u8(h, "health", &v) == ESP_OK) cfg_health = v;
+    if (nvs_get_u8(h, "netdebug", &v) == ESP_OK) cfg_net_debug = v;
     size_t l = sizeof target_str;
     if (nvs_get_str(h, "target", target_str, &l) != ESP_OK) target_str[0] = 0;
     uint32_t tz; if (nvs_get_u32(h, "tz", &tz) == ESP_OK) tz_offset = tz;
@@ -195,6 +198,7 @@ static void dump_file(const char *name)
     if (!f) { printf("dump: cannot open %s\n", name); return; }
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
     printf("FILEBEGIN %s %ld\n", name, sz);
+    netlog_mute(true);
     uint8_t in[96]; unsigned char out[140]; uint16_t crc = 0; size_t n;
     while ((n = fread(in, 1, sizeof in, f)) > 0) {
         size_t ol; mbedtls_base64_encode(out, sizeof out - 1, &ol, in, n); out[ol] = 0;
@@ -202,6 +206,7 @@ static void dump_file(const char *name)
         printf("FB64 %s\n", out);
     }
     fclose(f);
+    netlog_mute(false);
     printf("FILEEND %s crc=%04x\n", name, crc);
 }
 
@@ -485,9 +490,12 @@ static void parse_directory(const uint8_t *d, size_t n)
         uint16_t number = rd16(d + i + 4); uint8_t sflags = d[i + 6], fflags = d[i + 7];
         bool w = wanted(e.dtype, e.sub);
         if (w && e.sub == 32 && e.ts <= me.mon_seen) w = false;
+        bool have = w && have_file(&e);
+        if (!w || have) netlog_mute(true);          /* the whole list would push everything else out of the log */
         printf("DIRENT idx=%u type=%u/%u num=%u sflags=0x%02x fflags=0x%02x size=%lu ts=%lu%s\n", e.idx, e.dtype, e.sub, number, sflags, fflags,
                (unsigned long)e.size, (unsigned long)e.ts, w ? " *" : "");
-        if (w && have_file(&e)) { stat_skip++; w = false; }
+        netlog_mute(false);
+        if (have) { stat_skip++; w = false; }
         if (w && q_tail - q_head < 128) queue_[q_tail++ % 128] = e;
         else if (w) monitor_gap = resync_pending = true;       /* the rest in another run */
     }
@@ -602,9 +610,12 @@ static void send_pb_status(uint16_t req, uint32_t off)
 
 static void pb_complete(uint16_t req, const uint8_t *d, size_t n)
 {
-    printf("PB req=%u len=%u hex=", req, (unsigned)n);
+    printf("PB req=%u len=%u\n", req, (unsigned)n);
+    netlog_mute(true);                          /* apps put their access tokens in here */
+    printf("PB hex=");
     for (size_t i = 0; i < n && i < 480; i++) printf("%02x", d[i]);
     printf("%s\n", n > 480 ? "..." : "");
+    netlog_mute(false);
     pbhttp_handle(req, d, n);
 }
 
@@ -850,6 +861,7 @@ static void handle_cmd(char *line)
     else if (!strncmp(line, "archive ", 8)) { cfg_archive = atoi(line + 8); cfg_save("archive", cfg_archive); printf("archive=%d\n", cfg_archive); }
     else if (!strncmp(line, "alltypes ", 9)) { cfg_all_types = atoi(line + 9); cfg_save("alltypes", cfg_all_types); printf("alltypes=%d\n", cfg_all_types); }
     else if (!strncmp(line, "autodump ", 9)) { cfg_auto_dump = atoi(line + 9); cfg_save("autodump", cfg_auto_dump); printf("autodump=%d\n", cfg_auto_dump); }
+    else if (!strncmp(line, "netdebug ", 9)) { cfg_net_debug = atoi(line + 9); cfg_save("netdebug", cfg_net_debug); printf("netdebug=%d\n", cfg_net_debug); }
     else if (!strncmp(line, "health ", 7)) { cfg_health = atoi(line + 7); cfg_save("health", cfg_health); printf("health=%d\n", cfg_health); }
     else if (!strncmp(line, "legacy ", 7)) { cfg_legacy = atoi(line + 7); notify_set_legacy(cfg_legacy); cfg_save("legacy", cfg_legacy); printf("legacy=%d\n", cfg_legacy); }
     else if (!strncmp(line, "notify ", 7)) {        /* a try from the console; the answer is printed */
@@ -1049,30 +1061,43 @@ static void on_sync(void)
 static void host_task(void *p) { nimble_port_run(); nimble_port_freertos_deinit(); }
 
 /* ---------------------------------------------------------------- serial commands */
+static void run_line(char *line)
+{
+    if (!strncmp(line, "pin ", 4) && conn_h != BLE_HS_CONN_HANDLE_NONE) {
+        struct ble_sm_io io = { .action = BLE_SM_IOACT_INPUT, .passkey = strtoul(line + 4, NULL, 10) };
+        printf("inject pin rc=%d\n", ble_sm_inject_io(conn_h, &io));
+    } else if (!strcmp(line, "unbond")) { ble_store_clear(); printf("bonds cleared\n"); }
+    else if (!strcmp(line, "disc") && conn_h != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(conn_h, BLE_ERR_REM_USER_CONN_TERM);
+    else if (!strncmp(line, "pbtest ", 7)) { char u[200]; sscanf(line + 7, "%199s", u); pbhttp_selftest(u, strstr(line, " post") != NULL); }
+    else if (!strncmp(line, "oauthtest ", 10)) { char e[80]; printf("oauthtest %s\n", pbhttp_oauth_submit(line + 10, e, sizeof e) ? "sent" : e); }
+    else if (!strcmp(line, "near")) { app_near_t n[8]; int c = app_nearby(n, 8); for (int i = 0; i < c; i++) printf("NEAR %s '%s' rssi=%d age=%us\n", n[i].addr, n[i].name, n[i].rssi, (unsigned)n[i].age_s); printf("NEAR_DONE %d disc_events=%lu\n", c, (unsigned long)disc_count); }
+    else if (!strncmp(line, "target ", 7)) printf("target %s\n", app_set_target(line + 7) ? "ok" : "invalid");
+    else if (!strncmp(line, "wifi ", 5)) wifi_mgr_serial(line + 5);
+    else if (!strcmp(line, "ota check") || !strcmp(line, "ota install")) printf("ota %s\n", ota_request(line[4] == 'i') ? "started" : "already running");
+    else if (!strncmp(line, "ota install ", 12)) printf("ota %s\n", ota_install_tag(line + 12) ? "started" : "already running, or not a version tag");
+    else if (!strncmp(line, "time ", 5)) {
+        unsigned long u = 0; long tz = 0; sscanf(line + 5, "%lu %ld", &u, &tz);
+        app_set_time(u, tz, true);
+    } else if (line[0]) post(EV_CMD, line, strlen(line));
+}
 static void cmd_task(void *p)
 {
-    char line[96]; int n = 0;
+    static char line[256]; int n = 0;
     for (;;) {
         uint8_t c;
         if (uart_read_bytes(UART_NUM_0, &c, 1, portMAX_DELAY) != 1) continue;
-        if (c != '\n' && c != '\r') { if (n < 95) line[n++] = c; continue; }
+        if (c != '\n' && c != '\r') { if (n < (int)sizeof line - 1) line[n++] = c; continue; }
         line[n] = 0; n = 0;
-        if (!strncmp(line, "pin ", 4) && conn_h != BLE_HS_CONN_HANDLE_NONE) {
-            struct ble_sm_io io = { .action = BLE_SM_IOACT_INPUT, .passkey = strtoul(line + 4, NULL, 10) };
-            printf("inject pin rc=%d\n", ble_sm_inject_io(conn_h, &io));
-        } else if (!strcmp(line, "unbond")) { ble_store_clear(); printf("bonds cleared\n"); }
-        else if (!strcmp(line, "disc") && conn_h != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(conn_h, BLE_ERR_REM_USER_CONN_TERM);
-        else if (!strncmp(line, "pbtest ", 7)) { char u[200]; sscanf(line + 7, "%199s", u); pbhttp_selftest(u, strstr(line, " post") != NULL); }
-        else if (!strncmp(line, "oauthtest ", 10)) { char e[80]; printf("oauthtest %s\n", pbhttp_oauth_submit(line + 10, e, sizeof e) ? "sent" : e); }
-        else if (!strcmp(line, "near")) { app_near_t n[8]; int c = app_nearby(n, 8); for (int i = 0; i < c; i++) printf("NEAR %s '%s' rssi=%d age=%us\n", n[i].addr, n[i].name, n[i].rssi, (unsigned)n[i].age_s); printf("NEAR_DONE %d disc_events=%lu\n", c, (unsigned long)disc_count); }
-        else if (!strncmp(line, "target ", 7)) printf("target %s\n", app_set_target(line + 7) ? "ok" : "invalid");
-        else if (!strncmp(line, "wifi ", 5)) wifi_mgr_serial(line + 5);
-        else if (!strcmp(line, "ota check") || !strcmp(line, "ota install")) printf("ota %s\n", ota_request(line[4] == 'i') ? "started" : "already running");
-        else if (!strncmp(line, "time ", 5)) {
-            unsigned long u = 0; long tz = 0; sscanf(line + 5, "%lu %ld", &u, &tz);
-            app_set_time(u, tz, true);
-        } else if (line[0]) post(EV_CMD, line, strlen(line));
+        run_line(line);
     }
+}
+static void console_task(void *line) { run_line(line); free(line); vTaskDelete(NULL); }
+bool app_console(const char *line)
+{
+    char *copy = strdup(line);
+    if (copy && xTaskCreate(console_task, "console", 4096, copy, 4, NULL) == pdPASS) return true;
+    free(copy);
+    return false;
 }
 
 /* ---------------------------------------------------------------- app.h API */
@@ -1096,7 +1121,7 @@ void app_get_status(app_status_t *s)
     s->stat_ok = stat_ok; s->stat_fail = stat_fail; s->stat_skip = stat_skip;
     if (cur.active) { strlcpy(s->cur_file, cur.name, sizeof s->cur_file); s->cur_off = cur.off; s->cur_size = cur.size; }
     s->last_sync_unix = last_sync_unix;
-    s->cfg_archive = cfg_archive; s->cfg_all_types = cfg_all_types; s->cfg_auto_dump = cfg_auto_dump; s->cfg_auto_update = cfg_auto_update; s->cfg_health = cfg_health;
+    s->cfg_archive = cfg_archive; s->cfg_all_types = cfg_all_types; s->cfg_auto_dump = cfg_auto_dump; s->cfg_auto_update = cfg_auto_update; s->cfg_health = cfg_health; s->cfg_net_debug = cfg_net_debug;
     strlcpy(s->target, target_str, sizeof s->target);
     s->time_set = time_set; s->unix_now = time_set ? unix_now() : 0; s->tz_offset = tz_offset;
 }
@@ -1115,6 +1140,7 @@ void app_set_config(const char *key, bool v)
     else if (!strcmp(key, "alltypes")) cfg_all_types = v;
     else if (!strcmp(key, "autodump")) cfg_auto_dump = v;
     else if (!strcmp(key, "health")) cfg_health = v;
+    else if (!strcmp(key, "netdebug")) cfg_net_debug = v;
     else if (!strcmp(key, "legacy")) { cfg_legacy = v; notify_set_legacy(v); }
     else if (!strcmp(key, "autoupdate")) cfg_auto_update = v;
     else return;
@@ -1155,6 +1181,9 @@ void app_set_time(uint32_t unix_utc, int32_t tz, bool set_tz)
 
 void app_main(void)
 {
+    netlog_start();
+    esp_log_level_set("NimBLE", ESP_LOG_WARN);   /* it reports every packet */
+    printf("BOOT %s reset=%d\n", ota_running_version(), esp_reset_reason());
     esp_err_t r = nvs_flash_init();
     if (r == ESP_ERR_NVS_NO_FREE_PAGES || r == ESP_ERR_NVS_NEW_VERSION_FOUND) { nvs_flash_erase(); nvs_flash_init(); }
     uart_driver_install(UART_NUM_0, 1024, 0, 0, NULL, 0);

@@ -172,7 +172,7 @@ These need the watch's monitoring files, which are fetched unless **Settings →
 
 ## Serial console
 
-Commands can be typed at the console (460800 baud) or sent through the web UI:
+Commands can be typed at the console (460800 baud), or sent over Wi-Fi (see [Debugging over Wi-Fi](#debugging-over-wi-fi)):
 
 | Command | Purpose |
 | --- | --- |
@@ -182,11 +182,20 @@ Commands can be typed at the console (460800 baud) or sent through the web UI:
 | `sync`, `status` | Start a sync, show link status |
 | `ls`, `get NAME OFF LEN`, `dump NAME`, `rm NAME\|all` | Inspect and manage stored files |
 | `ota check`, `ota install` | Look for a firmware release, install it |
-| `archive 0\|1`, `alltypes 0\|1`, `autodump 0\|1`, `autoupdate 0\|1`, `health 0\|1` | Settings (persisted in NVS) |
+| `ota install TAG` | Install the release with that tag, also an older one or a prerelease |
+| `archive 0\|1`, `alltypes 0\|1`, `autodump 0\|1`, `autoupdate 0\|1`, `health 0\|1`, `netdebug 0\|1` | Settings (persisted in NVS) |
 | `wifi ap\|forget\|connect SSID PASS\|scan\|info` | Wi-Fi management (`wifi ap 1` forces the hotspot on) |
 | `notify TEXT`, `legacy 0\|1` | Show a test notification; accept/decline instead of named buttons |
 | `pbtest URL [post]` | Run a proxy request without a watch |
 | `time UNIX TZ_SECONDS` | Set the clock |
+
+### Debugging over Wi-Fi
+
+Off by default, because the web UI has no login: anyone on the network could read the log and run commands. Turn it on with **Settings → Debugging over Wi-Fi**, then:
+
+- `tools/netlog.py HOST -f` follows the log. The last 7 KB are kept, also across a crash or restart, but not a power cut. File dumps, the full file list of the watch and the raw requests of watch apps, which can hold access tokens, go to the serial port only.
+- `tools/netlog.py HOST COMMAND` runs a console command, for example `tools/netlog.py HOST status`.
+- To try a build without USB, publish it as a prerelease (tag `v0.7.0-rc.1`, for example), which no device installs by itself, and run `tools/netlog.py HOST ota install v0.7.0-rc.1`. If it cannot get online, the device returns to the version before.
 
 ## Repository layout
 
@@ -201,6 +210,7 @@ Commands can be typed at the console (460800 baud) or sent through the web UI:
 | `main/notify.[ch]` | Notifications and their buttons (GFDI 5033-5036) |
 | `main/pbhttp.[ch]`, `main/garmin_json.[ch]` | Protobuf `HttpService` handling and Garmin JSON codec |
 | `main/wifi_mgr.[ch]` | Station/hotspot management, captive portal DNS, credential storage |
+| `main/netlog.[ch]` | Keeps the end of the log for reading over Wi-Fi |
 | `main/ota.[ch]`, `main/version.[ch]` | Firmware updates from GitHub releases, semantic-version policy |
 | `main/webui.[ch]`, `main/web/index.html` | HTTP API and the single-page UI |
 | `tools/` | Host-side helpers (below) |
