@@ -18,6 +18,7 @@ void watches_load(void)
     if (nvs_get_blob(h, "v1", b, &n) == ESP_OK && n % WATCHES_MAX == 0)      /* entries of older firmware are shorter */
         for (int i = 0; i < WATCHES_MAX; i++) memcpy(&all[i], b + i * (n / WATCHES_MAX), n / WATCHES_MAX);
     nvs_close(h);
+    for (int i = 0; i < WATCHES_MAX; i++) if (all[i].hr == 0xff) all[i].hr = all[i].hr_at = 0;      /* "none", kept by v0.6.2 */
 }
 int watches_list(watch_t *out)
 {

@@ -15,6 +15,7 @@
 #include <stdbool.h>
 
 typedef struct {
+    uint32_t watch;         /* serial number; no other watch gets to see it */
     uint32_t id;
     char title[64], body[200];
     char yes[16], no[16];   /* labels of the buttons; empty for none */
@@ -27,13 +28,14 @@ typedef void (*notify_send_fn)(const uint8_t *frame, size_t n);
 typedef void (*notify_answer_fn)(const notify_t *n, const char *answer);   /* yes | no | dismissed */
 
 void notify_init(notify_send_fn send, notify_answer_fn answer);
+void notify_set_watch(uint32_t serial);      /* who is connected, before it subscribes */
 void notify_link_down(void);                 /* the watch is gone; what is open is sent again when it is back */
 bool notify_enabled(void);                   /* the watch asked for notifications */
 void notify_set_legacy(bool on);             /* accept/decline from the start, without waiting for the watch to show it */
 void notify_set_max_packet(uint16_t n);      /* as the watch says in its device information; 0 if unknown */
 const char *notify_style(void);              /* unknown | named | accept, for the status page */
-void notify_add(const notify_t *n);          /* the same id replaces what is there */
-void notify_remove(uint32_t id);
+void notify_add(const notify_t *n);          /* the same id for the same watch replaces what is there */
+void notify_remove(uint32_t watch, uint32_t id);
 /* Incoming messages; p is the payload after the message type */
 void notify_on_subscription(const uint8_t *p, size_t n);
 void notify_on_control(const uint8_t *p, size_t n);

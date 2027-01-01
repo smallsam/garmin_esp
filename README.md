@@ -159,16 +159,17 @@ These need the watch's monitoring files, which are fetched unless **Settings →
 
 ## Notifications
 
-    curl -X POST http://DEVICE/api/notify -d '{"id": 1, "title": "Feed the chickens", "body": "Have you done this?",
+    curl -X POST http://DEVICE/api/notify -d '{"watch": 1234567890, "id": 1, "title": "Feed the chickens", "body": "Have you done this?",
       "yes": "Done", "no": "Not yet", "alert": true, "reply": "https://example.net/answer"}'
 
-- The reply is `{"ok": true}` once it is on its way, and `{"ok": false}` when the watch is not connected or has not asked for notifications, so the sender can try another way.
-- `yes` and `no` are labels of up to 15 bytes; leave them out for a message without buttons. The same `id` replaces a message, and `DELETE /api/notify?id=1` takes it away.
+- `watch` is required: the serial number of the watch the message is for, as listed by `GET /api/watches`. No other watch gets it, also not when the link breaks and another one connects. The device is connected to one watch at a time, and does not change over to deliver a message.
+- The reply is `{"ok": true}` once it is on its way, and `{"ok": false, "msg": "…"}` when that watch is not connected or has not asked for notifications, so the sender can try another way.
+- `yes` and `no` are labels of up to 15 bytes; leave them out for a message without buttons. The same `id` for the same watch replaces a message, and `DELETE /api/notify?watch=1234567890&id=1` takes it away.
 - Whether a notification vibrates or sounds is up to the watch's own settings; there is nothing in the message to change that. `"alert": true` rings the watch for 3 seconds as well, with the command behind Garmin's “Find my watch”. `GET /api/notify` shows as `can_alert` whether the watch has it.
-- The answer is posted to `reply` as `{"id": 1, "answer": "yes"}`, with `no` or `dismissed` as the other answers. It is tried again for about a minute.
+- The answer is posted to `reply` as `{"id": 1, "watch": 1234567890, "answer": "yes"}`, with `no` or `dismissed` as the other answers. It is tried again for about a minute.
 - Watches know one of two styles of buttons, and no capability flag says which. The first message is offered with named buttons. If the watch fetches it without asking for them, it is offered once more with accept and decline, and that is remembered until the link breaks. `/api/status` shows what the watch turned out to know, as `watch.buttons`: `unknown`, `named` or `accept`. `legacy 1` on the console (or `{"key": "legacy", "value": true}` to `/api/config`) uses accept and decline from the start.
 - To try it without a server, use the **Notifications** tab, which also documents the API, or `notify Feed the chickens` on the console. Both show the answer.
-- `GET /api/notify` tells whether the watch takes notifications, and the last answer: `{"connected": true, "ready": true, "buttons": "named", "can_alert": true, "answer": {"id": 1, "answer": "yes"}}`.
+- `GET /api/notify` tells which watch is connected, whether it takes notifications, and the last answer: `{"watch": 1234567890, "connected": true, "ready": true, "buttons": "named", "can_alert": true, "answer": {"watch": 1234567890, "id": 1, "answer": "yes"}}`.
 
 ## Serial console
 
