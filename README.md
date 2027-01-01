@@ -23,7 +23,7 @@ Developed and tested against a **Garmin Forerunner 935**. The **Forerunner 55** 
 
 | Watch | Connection and file sync | Notifications |
 | --- | --- | --- |
-| Forerunner 935 | Tested on a real watch | Not tested on a real watch |
+| Forerunner 935 | Tested on a real watch | Tested on a real watch |
 | Forerunner 55 | Not tested on a real watch | Not tested on a real watch |
 
 Gadgetbridge drives both with the same pairing, Multi-Link/GFDI, file sync and notification messages, and no model-specific handling. So does this firmware.
@@ -39,13 +39,15 @@ Verified on a real Forerunner 935:
 - Today's steps and the current heart rate, read live after a sync.
 - Auto-sync and the reconnect loop. A real activity was synced automatically and decoded with [fitparse](https://github.com/dtcooper/python-fitparse).
 - The Wi-Fi captive portal and provisioning flow, and the web UI.
+- Notifications with named buttons, with and without an alert, and the answer coming back.
+- Firmware updates: an unattended update from v0.6.0 to v0.6.1 over Wi-Fi, during a Bluetooth sync.
 - The web-request proxy against real HTTPS and LAN HTTP endpoints, using the built-in `pbtest` self-test (not yet with a real watch app).
 
 Not yet done or not yet proven:
 
-- **Notifications on a real watch.** The firmware builds, and `tools/test_notify.c` plays the watch's side, but no watch has shown one yet.
+- Posting the answer to a notification to its `reply` address, and the accept/decline style of buttons, with a real watch.
 - A real Connect IQ app (for example HassControl) making a request through the proxy. OAuth-style login requests are **not** supported, so use a long-lived access token in the app's settings.
-- An over-the-air update on real hardware. The updater has been run in QEMU against a mock release server, including rollback, but not over Wi-Fi alongside Bluetooth.
+- Returning to the previous version after a bad update, on real hardware. It has been run in QEMU.
 - **Webhooks on the device.** Tested on a computer against files from a real Forerunner 935 (`tools/test_webhook.c`), not yet delivered from an ESP32.
 - Web UI authentication.
 
@@ -158,14 +160,15 @@ These need the watch's monitoring files, which are fetched unless **Settings →
 ## Notifications
 
     curl -X POST http://DEVICE/api/notify -d '{"id": 1, "title": "Feed the chickens", "body": "Have you done this?",
-      "yes": "Done", "no": "Not yet", "reply": "https://example.net/answer"}'
+      "yes": "Done", "no": "Not yet", "alert": true, "reply": "https://example.net/answer"}'
 
 - The reply is `{"ok": true}` once it is on its way, and `{"ok": false}` when the watch is not connected or has not asked for notifications, so the sender can try another way.
 - `yes` and `no` are labels of up to 15 bytes; leave them out for a message without buttons. The same `id` replaces a message, and `DELETE /api/notify?id=1` takes it away.
+- Whether a notification vibrates or sounds is up to the watch's own settings; there is nothing in the message to change that. `"alert": true` rings the watch for 3 seconds as well, with the command behind Garmin's “Find my watch”. `GET /api/notify` shows as `can_alert` whether the watch has it.
 - The answer is posted to `reply` as `{"id": 1, "answer": "yes"}`, with `no` or `dismissed` as the other answers. It is tried again for about a minute.
 - Watches know one of two styles of buttons, and no capability flag says which. The first message is offered with named buttons. If the watch fetches it without asking for them, it is offered once more with accept and decline, and that is remembered until the link breaks. `/api/status` shows what the watch turned out to know, as `watch.buttons`: `unknown`, `named` or `accept`. `legacy 1` on the console (or `{"key": "legacy", "value": true}` to `/api/config`) uses accept and decline from the start.
 - To try it without a server, use the **Notifications** tab, which also documents the API, or `notify Feed the chickens` on the console. Both show the answer.
-- `GET /api/notify` tells whether the watch takes notifications, and the last answer: `{"connected": true, "ready": true, "buttons": "named", "answer": {"id": 1, "answer": "yes"}}`.
+- `GET /api/notify` tells whether the watch takes notifications, and the last answer: `{"connected": true, "ready": true, "buttons": "named", "can_alert": true, "answer": {"id": 1, "answer": "yes"}}`.
 
 ## Serial console
 

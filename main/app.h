@@ -13,6 +13,7 @@ typedef struct {
     uint32_t cur_off, cur_size;
     uint32_t last_sync_unix;
     bool notify_ready;                  /* the watch takes notifications */
+    bool can_alert;                     /* ... and can be made to ring */
     const char *notify_style;           /* which buttons it turned out to know: unknown | named | accept */
     bool cfg_legacy, cfg_archive, cfg_all_types, cfg_auto_dump, cfg_auto_update, cfg_health;
     char target[18];

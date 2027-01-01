@@ -66,6 +66,7 @@ static bool cfg_health = true;       /* pull monitoring files for steps and hear
 #define MONITOR_KEEP 100              /* of those, how many stay stored */
 static bool cfg_all_types = false;   /* also pull sleep and the like; monitoring files go by cfg_health alone */
 #define AUTO_SYNC_PERIOD_MS (10 * 60 * 1000)
+#define RETRY_SYNC_MS (60 * 1000)     /* after a sync that failed */
 static int64_t auto_sync_at;         /* ms timestamp; 0 = none scheduled */
 static bool resync_pending;
 
@@ -397,10 +398,11 @@ static void sync_finish(const char *why)
     free(cur.dir); cur.dir = NULL; cur.active = false;
     if (sync_running) {
         sync_running = false;
+        bool done = !strcmp(why, "done");
         printf("SYNC_END %s ok=%d fail=%d skip=%d\n", why, stat_ok, stat_fail, stat_skip);
         send_sysevent(SYSEV_SYNC_COMPLETE);
-        last_sync_unix = time_set ? unix_now() : 0;
-        if (watch_serial && !strcmp(why, "done")) {
+        if (done) last_sync_unix = time_set ? unix_now() : 0;
+        if (watch_serial && done) {
             watch_t w = { 0 };
             if (!watches_get(watch_serial, &w)) { w.serial = watch_serial; w.tz_min = (int32_t)tz_offset / 60; }
             if (watch_product) w.product = watch_product;
@@ -409,7 +411,7 @@ static void sync_finish(const char *why)
             if (cfg_health) live_start(); else send_state(&w);     /* live_finish sends the state too */
             if (cfg_health) prune_monitor();
         }
-        auto_sync_at = now_ms() + (resync_pending ? 1000 : AUTO_SYNC_PERIOD_MS);
+        auto_sync_at = now_ms() + (resync_pending ? 1000 : done ? AUTO_SYNC_PERIOD_MS : RETRY_SYNC_MS);
         resync_pending = false;
     }
 }
@@ -424,6 +426,7 @@ static void request_download(uint16_t idx)
 static void file_done(bool ok)
 {
     if (cur.f) { fclose(cur.f); cur.f = NULL; }
+    if (cur.is_dir && !ok) { stat_fail++; sync_finish("no directory"); return; }
     if (!cur.is_dir) {
         char path[64]; snprintf(path, sizeof path, "/spiffs/%s", cur.name);
         if (!ok) { unlink(path); stat_fail++; if (cur.e.sub == 32) monitor_gap = true; printf("FILE_FAIL %s\n", cur.name); }
@@ -509,29 +512,32 @@ static void on_download_response(const uint8_t *p, size_t n)
     }
 }
 
+static void chunk_ack(uint8_t status)
+{
+    uint8_t b[24]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_RESPONSE);
+    gfdi_put16(&m, GFDI_FILE_TRANSFER_DATA); gfdi_put8(&m, ST_ACK); gfdi_put8(&m, status); gfdi_put32(&m, cur.off);
+    send_gfdi(b, gfdi_msg_finish(&m));
+}
 static void on_chunk(const uint8_t *p, size_t n)
 {
     if (!cur.active || !cur.got_resp || n < 7) { printf("stray chunk\n"); return; }
     uint16_t crc = rd16(p + 1); uint32_t off = rd32(p + 3); const uint8_t *d = p + 7; size_t dl = n - 7;
     uint8_t status = 0; /* transfer status: OK */
+    if (off < cur.off && off + dl <= cur.off) {      /* sent again because our answer was late or lost: say where we are */
+        printf("CHUNK again off=%lu, have %lu\n", (unsigned long)off, (unsigned long)cur.off);
+        cur.last_ms = now_ms(); chunk_ack(0);
+        return;
+    }
     uint16_t calc = gfdi_crc(cur.crc, d, dl);
     if (off != cur.off) { printf("CHUNK offset mismatch got=%lu want=%lu\n", (unsigned long)off, (unsigned long)cur.off); status = 4; }
     else if (calc != crc) { printf("CHUNK crc mismatch off=%lu got=%04x calc=%04x\n", (unsigned long)off, crc, calc); status = 3; }
     else if (cur.off + dl > cur.size) { printf("CHUNK overflows file\n"); status = 2; }
-    if (status) {
-        uint8_t b[24]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_RESPONSE);
-        gfdi_put16(&m, GFDI_FILE_TRANSFER_DATA); gfdi_put8(&m, ST_ACK); gfdi_put8(&m, status); gfdi_put32(&m, cur.off);
-        send_gfdi(b, gfdi_msg_finish(&m));
-        file_done(false);
-        return;
-    }
+    if (status) { chunk_ack(status); file_done(false); return; }
     cur.crc = calc;
     if (cur.is_dir) memcpy(cur.dir + cur.off, d, dl);
     else if (fwrite(d, 1, dl, cur.f) != dl) { printf("fwrite failed (storage full?)\n"); status = 2; }
     cur.off += dl; cur.last_ms = now_ms();
-    uint8_t b[24]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_RESPONSE);
-    gfdi_put16(&m, GFDI_FILE_TRANSFER_DATA); gfdi_put8(&m, ST_ACK); gfdi_put8(&m, status); gfdi_put32(&m, cur.off);
-    send_gfdi(b, gfdi_msg_finish(&m));
+    chunk_ack(status);
     if (status) { file_done(false); return; }
     if (cur.off >= cur.size) {
         if (cur.is_dir) { parse_directory(cur.dir, cur.size); free(cur.dir); cur.dir = NULL; cur.active = false; download_next(); }
@@ -658,6 +664,25 @@ static void pbtx_on_status(const uint8_t *q, size_t qn)   /* RESPONSE to 5044: s
     if (pbtx.it.total <= off + PB_CHUNK) { pbtx_done("complete"); return; }
     pbtx.off = off + PB_CHUNK; pbtx_chunk();
 }
+/* "Find my watch": it vibrates and sounds until it is told to stop. A notification itself is only as loud as the watch's
+ * own settings make it, and has no field to change that. */
+#define RING_MS 3000
+#define CAP_FIND_MY_WATCH 9
+static int64_t ring_until;                 /* ms; 0 = not ringing */
+static bool can_ring;
+static void send_ring(bool on)
+{
+    static uint16_t req;
+    static const uint8_t start[] = { 0x62, 4, 0x0a, 2, 0x08, RING_MS / 1000 + 2 };     /* stops by itself after that, should the link break */
+    static const uint8_t stop[] = { 0x62, 2, 0x1a, 0 };
+    size_t n = on ? sizeof start : sizeof stop;
+    uint8_t b[40]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_PROTOBUF_REQUEST);
+    gfdi_put16(&m, req = (req + 1) & 0x7fff); gfdi_put32(&m, 0); gfdi_put32(&m, n); gfdi_put32(&m, n); gfdi_putbytes(&m, on ? start : stop, n);
+    send_gfdi(b, gfdi_msg_finish(&m));
+    ring_until = on ? now_ms() + RING_MS : 0;
+    printf("RING %s\n", on ? "start" : "stop");
+}
+
 void gfdi_send_pb_response(uint16_t req, uint8_t *buf, size_t len)
 {
     if (req >= 0xFF00) {                       /* self-test: dump instead of transmitting */
@@ -692,7 +717,10 @@ static void on_frame(const uint8_t *frame, size_t len, void *ctx)
         break;
     }
     case GFDI_CONFIGURATION: {
-        printf("CONFIG from watch, %d cap bytes\n", n ? p[0] : 0);
+        printf("CONFIG from watch, %d cap bytes ", n ? p[0] : 0);
+        for (size_t i = 1; i < n && i <= p[0]; i++) printf("%02x", p[i]);
+        printf("\n");
+        can_ring = n > 1 + CAP_FIND_MY_WATCH / 8 && p[0] > CAP_FIND_MY_WATCH / 8 && (p[1 + CAP_FIND_MY_WATCH / 8] >> (CAP_FIND_MY_WATCH % 8) & 1);
         send_ack(type, ST_ACK);
         uint8_t b[40]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_CONFIGURATION);
         gfdi_put8(&m, sizeof CAPS); gfdi_putbytes(&m, CAPS, sizeof CAPS);
@@ -725,6 +753,11 @@ static void on_frame(const uint8_t *frame, size_t len, void *ctx)
         break;
     }
     case GFDI_PROTOBUF_REQUEST: on_protobuf(p, n); break;
+    case GFDI_PROTOBUF_RESPONSE:            /* to send_ring, the only thing we ask for */
+        send_ack(type, ST_ACK);
+        printf("PB response "); for (size_t i = 14; i < n && i < 64; i++) printf("%02x", p[i]);
+        printf("\n");
+        break;
     case GFDI_NOTIFICATION_SUBSCRIPTION: notify_on_subscription(p, n); break;
     case GFDI_NOTIFICATION_CONTROL: notify_on_control(p, n); break;
     case GFDI_BATTERY_STATUS:
@@ -771,6 +804,7 @@ static void reset_link_state(void)
 {
     notify_link_down();
     live_finish();
+    ring_until = 0; can_ring = false;
     watch_serial = 0;
     gfdi_handle = -1; init_done = false; auto_sync_at = 0; resync_pending = false;
     if (pbtx.active) { free(pbtx.it.buf); pbtx.active = false; }
@@ -802,6 +836,7 @@ static void on_answer(const notify_t *n, const char *answer)
     last_answer.id = n->id; strlcpy(last_answer.answer, answer, sizeof last_answer.answer);
     portEXIT_CRITICAL(&answer_mux);
     printf("NOTIFY id=%lu answer=%s\n", (unsigned long)n->id, answer);
+    if (ring_until) send_ring(false);
     if (n->reply[0]) pbhttp_answer(n->reply, n->id, answer);
 }
 
@@ -832,11 +867,12 @@ static void gfdi_task(void *arg)
     learn_stored();
     gfdi_decoder_init(&decoder, dec_buf, dec_tmp, sizeof dec_buf, on_frame, NULL);
     for (;;) {
+        if (ring_until && now_ms() >= ring_until) send_ring(false);
         if (xQueueReceive(evq, &ev, pdMS_TO_TICKS(500)) != pdTRUE) {
             if (conn_h == BLE_HS_CONN_HANDLE_NONE && now_ms() - last_rescan_ms > 15000) rescan();
             if (pbtx.active && now_ms() - pbtx.last_ms > 10000) pbtx_done("timeout");
             if (auto_sync_at && init_done && !sync_running && now_ms() >= auto_sync_at) { auto_sync_at = 0; printf("AUTO_SYNC\n"); start_sync(); }
-            if (cur.active && now_ms() - cur.last_ms > 30000) { printf("SYNC_TIMEOUT %s\n", cur.name); if (cur.is_dir) sync_finish("timeout"); else file_done(false); }
+            if (cur.active && now_ms() - cur.last_ms > 30000) { printf("SYNC_TIMEOUT %s\n", cur.name); file_done(false); }
             if (live.active && now_ms() > live.until) live_finish();
             if (!sync_running && !live.active) hook_tick();
             continue;
@@ -849,7 +885,7 @@ static void gfdi_task(void *arg)
             if (gfdi_handle < 0) { free(it.buf); break; }
             if (pbq_n < 4) { pbq[pbq_n++] = it; pbtx_start_next(); } else free(it.buf);
             break; }
-        case EV_TELL: { notify_t *n; memcpy(&n, ev.d, sizeof n); stamp(n); notify_add(n); free(n); break; }
+        case EV_TELL: { notify_t *n; memcpy(&n, ev.d, sizeof n); stamp(n); notify_add(n); if (n->alert && can_ring) send_ring(true); free(n); break; }
         case EV_UNTELL: { uint32_t id; memcpy(&id, ev.d, sizeof id); notify_remove(id); break; }
         case EV_CMD: ev.d[ev.len] = 0; handle_cmd((char *)ev.d); break;
         }
@@ -1054,7 +1090,7 @@ void app_notify_remove(uint32_t id) { post(EV_UNTELL, &id, sizeof id); }
 void app_get_status(app_status_t *s)
 {
     memset(s, 0, sizeof *s);
-    s->notify_ready = notify_enabled(); s->notify_style = notify_style(); s->cfg_legacy = cfg_legacy;
+    s->notify_ready = notify_enabled(); s->can_alert = can_ring; s->notify_style = notify_style(); s->cfg_legacy = cfg_legacy;
     s->ble_connected = conn_h != BLE_HS_CONN_HANDLE_NONE; s->gfdi_ready = gfdi_handle >= 0; s->init_done = init_done;
     s->sync_running = sync_running; s->need_pin = need_pin; s->have_target = have_target; s->mtu = mtu;
     s->stat_ok = stat_ok; s->stat_fail = stat_fail; s->stat_skip = stat_skip;

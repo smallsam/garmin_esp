@@ -169,6 +169,7 @@ code{font:13px ui-monospace,Menlo,Consolas,monospace}
     <label class="f" for="nBody">Message</label><input type="text" id="nBody" maxlength="199" value="Have you done this?">
     <div class="two"><div><label class="f" for="nYes">First button</label><input type="text" id="nYes" maxlength="15" value="Done"></div>
     <div><label class="f" for="nNo">Second button</label><input type="text" id="nNo" maxlength="15" value="Not yet"></div></div>
+    <label class="toggle" style="margin-top:10px"><span>Sound and vibrate<small id="nAlertHelp">Rings the watch for 3 seconds, like “Find my watch”. Without this, the watch's own notification settings decide.</small></span><input type="checkbox" id="nAlert" checked></label>
     <div class="actions"><button class="btn" id="nSend">Send to watch</button><button class="btn sec" id="nRemove" disabled>Remove from watch</button></div>
     <div class="msg" id="nMsg" role="status"></div>
   </div>
@@ -181,6 +182,7 @@ code{font:13px ui-monospace,Menlo,Consolas,monospace}
       <tr><td><code>body</code></td><td>The message. Up to 199 bytes.</td></tr>
       <tr><td><code>id</code></td><td>A number you choose. Sending the same one again replaces the message.</td></tr>
       <tr><td><code>yes</code>, <code>no</code></td><td>Button labels, up to 15 bytes each. Leave both out for a message without buttons.</td></tr>
+      <tr><td><code>alert</code></td><td><code>true</code> makes the watch sound and vibrate for 3 seconds. Without it, the watch's own notification settings decide. <code>GET /api/notify</code> shows as <code>can_alert</code> whether yours can do this.</td></tr>
       <tr><td><code>reply</code></td><td>Address the answer is posted to. Up to 199 bytes.</td></tr>
     </table>
     <p class="sub">Accented letters and emoji take more than one byte.</p>
@@ -365,13 +367,13 @@ const nBytes={nTitle:63,nBody:199,nYes:15,nNo:15};
 $('nCurl').textContent=`curl -X POST ${location.origin}/api/notify \\
   -d '{"id": 1, "title": "Feed the chickens",
        "body": "Have you done this?",
-       "yes": "Done", "no": "Not yet",
+       "yes": "Done", "no": "Not yet", "alert": true,
        "reply": "https://example.net/answer"}'`;
 $('nDel').textContent=`curl -X DELETE '${location.origin}/api/notify?id=1'`;
 async function loadNotify(){
  try{const n=await api('/api/notify');
   $('nReady').innerHTML=n.ready?chip('ready','ok'):chip(n.connected?'not accepting notifications':'not connected','warn');
-  $('nHelp').style.display=n.connected&&!n.ready?'block':'none'; $('nSend').disabled=!n.ready;
+  $('nHelp').style.display=n.connected&&!n.ready?'block':'none'; $('nSend').disabled=!n.ready; $('nAlert').disabled=n.ready&&!n.can_alert;
   if(nId&&n.answer&&n.answer.id===nId){const a=n.answer.answer;
    setMsg('nMsg','Answer from the watch: '+(a==='yes'?$('nYes').value||a:a==='no'?$('nNo').value||a:a),'ok');nId=0;$('nRemove').disabled=true}
  }catch(e){}}
@@ -381,7 +383,7 @@ $('nSend').onclick=async()=>{
  if(long)return setMsg('nMsg',`${document.querySelector(`label[for=${long}]`).textContent} is longer than ${nBytes[long]} bytes.`,'bad');
  if(!$('nTitle').value.trim())return setMsg('nMsg','Enter a title.','bad');
  const id=900000+Math.floor(Math.random()*99999);
- try{const r=await post('/api/notify',{id,title:$('nTitle').value,body:$('nBody').value,yes:$('nYes').value,no:$('nNo').value});
+ try{const r=await post('/api/notify',{id,title:$('nTitle').value,body:$('nBody').value,yes:$('nYes').value,no:$('nNo').value,alert:$('nAlert').checked&&!$('nAlert').disabled});
   if(r.ok){nId=id;$('nRemove').disabled=false}
   setMsg('nMsg',r.ok?'Sent. Look at the watch; the answer shows up here.':'Not sent: '+r.msg,r.ok?'':'bad')}catch(e){setMsg('nMsg','Could not reach the device.','bad')}};
 $('nRemove').onclick=async()=>{try{await api('/api/notify?id='+nId,{method:'DELETE'});nId=0;$('nRemove').disabled=true;setMsg('nMsg','Removed.')}catch(e){setMsg('nMsg','Could not reach the device.','bad')}};
