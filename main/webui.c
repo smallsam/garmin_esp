@@ -194,6 +194,11 @@ static esp_err_t h_watches(httpd_req_t *r)
 {
     watch_t w[WATCHES_MAX]; int n = watches_list(w);
     app_link_t l[APP_LINKS]; int nl = app_links(l, APP_LINKS); bool listed[APP_LINKS] = { false };
+    /* A record from before addresses were kept belongs to the one pairing that fits no other, if there is just one of each */
+    static const uint8_t none[6]; int rec = -1, peer = -1, recs = 0, peers = 0;
+    for (int i = 0; i < n; i++) if (!memcmp(w[i].addr, none, 6)) { rec = i; recs++; }
+    for (int k = 0; k < nl; k++) { bool fits = l[k].serial; for (int i = 0; i < n; i++) fits |= !memcmp(l[k].raw, w[i].addr, 6); if (!fits) { peer = k; peers++; } }
+    if (recs == 1 && peers == 1) memcpy(w[rec].addr, l[peer].raw, 6);
     cJSON *arr = cJSON_CreateArray();
     for (int i = 0; i < n; i++) {
         int k = 0; while (k < nl && memcmp(l[k].raw, w[i].addr, 6) && (!l[k].serial || l[k].serial != w[i].serial)) k++;

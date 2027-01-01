@@ -1123,6 +1123,21 @@ static link_t *free_link(void)
     for (link_t *l = links; l < links + LINKS; l++) if (!l->used) return l;
     return NULL;
 }
+/* A watch at the edge of the range would be tried again and again, which costs its battery and everybody's radio time. So
+ * after each attempt that came to nothing it is left alone for longer, up to five minutes. */
+static struct { uint8_t a[6]; int fails; int64_t until; } backoff[LINKS + 1];
+static void attempt_failed(const uint8_t *a)
+{
+    int i = 0; while (i < LINKS && backoff[i].fails && memcmp(backoff[i].a, a, 6)) i++;
+    if (memcmp(backoff[i].a, a, 6)) { memcpy(backoff[i].a, a, 6); backoff[i].fails = 0; }
+    if (backoff[i].fails < 10) backoff[i].fails++;
+    backoff[i].until = now_ms() + (backoff[i].fails > 2 ? 30000 * backoff[i].fails : 3000);
+}
+static bool backed_off(const uint8_t *a)
+{
+    for (int i = 0; i <= LINKS; i++) if (backoff[i].fails && !memcmp(backoff[i].a, a, 6)) return now_ms() < backoff[i].until;
+    return false;
+}
 static bool is_known(const uint8_t *a) { for (int i = 0; i < nknown; i++) if (!memcmp(known[i].val, a, 6)) return true; return false; }
 static void known_refresh(void)
 {
@@ -1205,6 +1220,7 @@ static void rescan(void)
     start_scan();
 }
 
+static uint8_t trying[6];
 static void on_disc(const struct ble_gap_disc_desc *d)
 {
     disc_count++;
@@ -1224,11 +1240,11 @@ static void on_disc(const struct ble_gap_disc_desc *d)
             if (name[0]) strlcpy(near_[slot].name, name, sizeof near_[slot].name);
         }
     }
-    if (!is_known(d->addr.val) || linked(d->addr.val) || sync_running || !free_link()) return;
+    if (!is_known(d->addr.val) || linked(d->addr.val) || sync_running || !free_link() || (backed_off(d->addr.val) && now_ms() >= near_until)) return;
     printf("FOUND watch ..%02x:%02x rssi=%d\n", d->addr.val[1], d->addr.val[0], d->rssi);
     ble_gap_disc_cancel();
     int rc = ble_gap_connect(own_addr_type, &d->addr, 10000, NULL, gap_event, NULL);
-    if (rc) { printf("connect rc=%d\n", rc); start_scan(); }
+    if (rc) { printf("connect rc=%d\n", rc); start_scan(); } else memcpy(trying, d->addr.val, 6);
 }
 
 static int gap_event(struct ble_gap_event *ev, void *arg)
@@ -1246,14 +1262,18 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
             memset(l->ml_rx, 0, sizeof l->ml_rx); memset(l->ml_tx, 0, sizeof l->ml_tx);
             l->used = true;
             printf("LINK %d security_initiate rc=%d\n", (int)(l - links), ble_gap_security_initiate(l->conn));
-        }
+        } else attempt_failed(trying);
         start_scan();
         break;
     }
     case BLE_GAP_EVENT_DISCONNECT:
         l = link_of(ev->disconnect.conn.conn_handle);
         printf("DISCONNECT reason=%d (0x%x) link=%d\n", ev->disconnect.reason, ev->disconnect.reason, l ? (int)(l - links) : -1);
-        if (l) { l->conn = BLE_HS_CONN_HANDLE_NONE; l->need_pin = false; post_link(EV_DISC, l - links, NULL, 0); }
+        if (l) {
+            if (!l->init_done) attempt_failed(l->addr);
+            else for (int i = 0; i <= LINKS; i++) if (!memcmp(backoff[i].a, l->addr, 6)) backoff[i].fails = 0;
+            l->conn = BLE_HS_CONN_HANDLE_NONE; l->need_pin = false; post_link(EV_DISC, l - links, NULL, 0);
+        }
         last_rescan_ms = now_ms() - 14000;      /* look for it in a second */
         break;
     case BLE_GAP_EVENT_PASSKEY_ACTION:
