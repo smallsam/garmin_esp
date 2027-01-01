@@ -230,8 +230,8 @@ static void http_task(void *arg)
     resp_t r = { .hdrs = cJSON_CreateObject() };
     int http_status = 0, status;
     int64_t t0 = esp_timer_get_time();
-    if (xSemaphoreTake(busy, pdMS_TO_TICKS(30000)) != pdTRUE) status = 200;
-    else { status = run_http(h, &http_status, &r); xSemaphoreGive(busy); }
+    if (!pbhttp_net_lock(30000)) status = 200;
+    else { status = run_http(h, &http_status, &r); pbhttp_net_unlock(); }
     log_add(h->url, status, http_status, r.n, (esp_timer_get_time() - t0) / 1000);
     size_t len = 0;
     uint8_t *out = h->raw ? build_raw_response(h, status, http_status, &r, &len) : build_web_response(h, status, http_status, &r, &len);
@@ -397,7 +397,24 @@ void pbhttp_load(void)
 {
     if (!busy) busy = xSemaphoreCreateMutex();
 }
-bool pbhttp_net_lock(uint32_t timeout_ms) { return xSemaphoreTake(busy, pdMS_TO_TICKS(timeout_ms)) == pdTRUE; }
+/* A handshake that runs out of memory fails in odd ways, such as a certificate that does not verify, and starves Wi-Fi and
+ * Bluetooth meanwhile. So it does not begin without: */
+#define TLS_FREE  (42 * 1024)
+#define TLS_BLOCK (17 * 1024)           /* the largest record there can be, in one piece */
+bool pbhttp_net_lock(uint32_t timeout_ms)
+{
+    int64_t until = esp_timer_get_time() + timeout_ms * 1000LL;
+    if (xSemaphoreTake(busy, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) return false;
+    while (heap_caps_get_free_size(MALLOC_CAP_8BIT) < TLS_FREE || heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < TLS_BLOCK) {
+        if (esp_timer_get_time() >= until) {
+            printf("NET postponed: heap=%u block=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+            xSemaphoreGive(busy);
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
+    return true;
+}
 void pbhttp_net_unlock(void) { xSemaphoreGive(busy); }
 
 /* Self test: build the protobuf a watch would send for a JSON GET and run it through the real pipeline.

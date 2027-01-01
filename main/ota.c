@@ -29,6 +29,7 @@
 #define OTA_CHECK_EVERY_S  (24 * 3600)
 #define OTA_RETRY_S        3600
 #define OTA_TICK_S         5
+#define OTA_STALL_S        90       /* without a byte: give up, as others wait for the network lock */
 #ifndef OTA_CONFIRM_S
 #define OTA_CONFIRM_S      30       /* a new image must stay on Wi-Fi this long to be kept */
 #endif
@@ -112,7 +113,11 @@ static bool install(const char *tag)
     }
     int size = esp_https_ota_get_image_size(h);
     esp_err_t e;
+    int got = 0; int64_t moved_s = up_s();
     while ((e = esp_https_ota_perform(h)) == ESP_ERR_HTTPS_OTA_IN_PROGRESS) {
+        int n = esp_https_ota_get_image_len_read(h);
+        if (n != got) { got = n; moved_s = up_s(); }
+        else if (up_s() - moved_s > OTA_STALL_S) { esp_https_ota_abort(h); return fail("The download came to a standstill"); }    /* a dead connection reads as "in progress" for ever */
         int pc = size > 0 ? (int)(100LL * esp_https_ota_get_image_len_read(h) / size) : 0;
         xSemaphoreTake(lock, portMAX_DELAY); st.percent = pc; xSemaphoreGive(lock);
         vTaskDelay(1);
@@ -141,7 +146,7 @@ static void ota_task(void *arg)
 {
     job_t job = (job_t)(intptr_t)arg;
     bool ok = pbhttp_net_lock(35000), done = false;     /* one TLS session at a time: there is not enough heap for two */
-    if (!ok) fail("Busy with a web request from the watch");
+    if (!ok) fail("Busy, or too little free memory. It is tried again later.");
     else if (job == JOB_TAG) {
         set_state(OTA_DOWNLOADING);
         ok = done = install(want_tag);

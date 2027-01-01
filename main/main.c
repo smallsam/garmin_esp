@@ -32,8 +32,10 @@
 #include "notify.h"
 #include "ota.h"
 #include "netlog.h"
+#include "esp_heap_caps.h"
 #include "watches.h"
 #include "webhook.h"
+#include "sent.h"
 
 #define TAG "gc"
 void ble_store_config_init(void);
@@ -65,7 +67,6 @@ static bool cfg_legacy = false;      /* accept/decline on the watch, if it does 
 static bool cfg_auto_update = true;  /* install compatible firmware releases unattended */
 static bool cfg_net_debug = false;   /* log and console over Wi-Fi: there is no login */
 static bool cfg_health = true;       /* pull monitoring files for steps and heart rate */
-#define MONITOR_KEEP 100              /* of those, how many stay stored */
 static bool cfg_all_types = false;   /* also pull sleep and the like; monitoring files go by cfg_health alone */
 #define AUTO_SYNC_PERIOD_MS (10 * 60 * 1000)
 #define RETRY_SYNC_MS (60 * 1000)     /* after a sync that failed */
@@ -241,7 +242,7 @@ static void remove_files(const char *which)
     char names[32][40]; int n, total = 0;
     do {
         DIR *d = opendir("/spiffs"); struct dirent *e; int gone = 0; n = 0;
-        while (d && n < 32 && (e = readdir(d))) if (!strcmp(which, "all") || !strcmp(which, e->d_name)) strlcpy(names[n++], e->d_name, 40);
+        while (d && n < 32 && (e = readdir(d))) if ((!strcmp(which, "all") && strcmp(e->d_name, SENT_FILE)) || !strcmp(which, e->d_name)) strlcpy(names[n++], e->d_name, 40);
         if (d) closedir(d);
         for (int i = 0; i < n; i++) { char p[64]; snprintf(p, sizeof p, "/spiffs/%s", names[i]); gone += unlink(p) == 0; }
         total += gone;
@@ -325,23 +326,30 @@ static void on_new_file(const char *name, const entry_t *e)
     if (ok && e->sub == 32 && (found.hr || (found.steps && (w.walk != walk || w.run != run || w.day != day)))) hook_history(id.serial, name);
 }
 
-/* There is a new monitoring file with every sync, so only the latest are kept. They are not fetched again: see mon_seen. */
-static void prune_monitor(void)
+/* When the storage gets full, the oldest files of any kind go, but only what a webhook has received. What was never sent, or before this was recorded, is sent first and can go the next time. */
+#define ROOM_FROM 80                    /* percent used */
+#define ROOM_TO   70
+static void make_room(void)
 {
-    for (int deleted = 0; deleted < 20; deleted++) {
-        DIR *d = opendir("/spiffs"); struct dirent *e; char oldest[40] = ""; int n = 0;
-        while (d && (e = readdir(d))) {
-            if (strncmp(e->d_name, "m_", 2)) continue;
-            n++;
-            if (!oldest[0] || strcmp(e->d_name, oldest) < 0) strlcpy(oldest, e->d_name, sizeof oldest);
-        }
+    size_t total = 0, used = 0; if (esp_spiffs_info("storage", &total, &used) != ESP_OK || used < total / 100 * ROOM_FROM) return;
+    char last[16] = ""; int gone = 0, queued = 0;
+    for (int i = 0; i < 300 && used > total / 100 * ROOM_TO; i++) {
+        DIR *d = opendir("/spiffs"); struct dirent *e; char name[40] = "";
+        while (d && (e = readdir(d)))           /* the next one by time; the letter is left out of that */
+            if (e->d_name[0] && e->d_name[1] == '_' && strlen(e->d_name) < sizeof name && strncmp(e->d_name + 2, last, 13) > 0 && (!name[0] || strncmp(e->d_name + 2, name + 2, 13) < 0)) strlcpy(name, e->d_name, sizeof name);
         if (d) closedir(d);
-        char p[64]; snprintf(p, sizeof p, "/spiffs/%s", oldest);
-        fit_id_t id; watch_t w;
-        if (n <= MONITOR_KEEP || hook_waiting(oldest)) return;
-        if (fit_read_id(p, &id) && watches_get(id.serial, &w) && strtoul(oldest + 2, NULL, 16) > w.mon_seen) return;
-        printf("PRUNE %s\n", oldest); unlink(p);
+        if (!name[0]) break;
+        strlcpy(last, name + 2, 14);            /* "45974fd2_008f": the index tells the two kinds of one time apart */
+        char p[64]; snprintf(p, sizeof p, "/spiffs/%s", name);
+        fit_id_t id; struct stat st; watch_t w;
+        if (stat(p, &st) || !fit_read_id(p, &id) || hook_waiting(name)) continue;
+        if (!sent_has(id.serial, name, st.st_size)) { if (queued < 10) { hook_file(id.serial, name); queued++; } continue; }
+        if (name[0] == 'm' && watches_get(id.serial, &w) && strtoul(name + 2, NULL, 16) > w.mon_seen) continue;
+        if (unlink(p) == 0) { gone++; printf("ROOM %s deleted, the webhook has it\n", name); }
+        esp_spiffs_info("storage", &total, &used);
+        vTaskDelay(1);
     }
+    printf("ROOM %d deleted, %d sent first, %u%% used\n", gone, queued, (unsigned)(used * 100 / total));
 }
 
 /* First start with this firmware: learn from the files that are already here. */
@@ -424,7 +432,7 @@ static void sync_finish(const char *why)
             if (time_set) w.last_sync = last_sync_unix;
             watches_put(&w);
             if (cfg_health) live_start(); else send_state(&w);     /* live_finish sends the state too */
-            if (cfg_health) prune_monitor();
+            make_room();
         }
         auto_sync_at = now_ms() + (resync_pending ? 1000 : done ? AUTO_SYNC_PERIOD_MS : RETRY_SYNC_MS);
         resync_pending = false;
@@ -502,6 +510,7 @@ static void parse_directory(const uint8_t *d, size_t n)
         bool w = wanted(e.dtype, e.sub);
         if (w && e.sub == 32 && e.ts <= me.mon_seen && (stored_size(&e) < 0 || have_file(&e))) w = false;     /* a damaged one is fetched again */
         bool have = w && have_file(&e);
+        if (w && !have && stored_size(&e) < 0) { char name[40]; entry_name(&e, name, sizeof name); have = sent_has(watch_serial, name, e.size); }     /* deleted to make room */
         if (!w || have) netlog_mute(true);          /* the whole list would push everything else out of the log */
         printf("DIRENT idx=%u type=%u/%u num=%u sflags=0x%02x fflags=0x%02x size=%lu ts=%lu%s\n", e.idx, e.dtype, e.sub, number, sflags, fflags,
                (unsigned long)e.size, (unsigned long)e.ts, w ? " *" : "");
@@ -885,12 +894,119 @@ static void handle_cmd(char *line)
     else if (!strcmp(line, "status")) printf("STATUS conn=%d mtu=%u gfdi=%d init=%d sync=%d heap=%lu\n", conn_h != BLE_HS_CONN_HANDLE_NONE, mtu, gfdi_handle, init_done, sync_running, (unsigned long)esp_get_free_heap_size());
 }
 
+/* ---------------------------------------------------------------- staying up
+ * Nobody is there to press a button. What is known to recover by itself is left alone; this is for what does not. */
+#define GUARD_TICK_S 60
+#define STUCK_S      (15 * 60)          /* the GFDI task has not come round */
+#define LOW_HEAP     (14 * 1024)        /* not enough to do anything with; normally there is four times that */
+#define LOW_HEAP_S   (15 * 60)
+#define OFFLINE_S    (24 * 3600)        /* the Wi-Fi manager retries every 30 s, so by then it is not that */
+static volatile int64_t gfdi_alive_ms;
+static void guard_cb(void *arg)
+{
+    static int low_s, offline_s;
+    wifi_info_t w; wifi_mgr_info(&w);
+    low_s = esp_get_free_heap_size() < LOW_HEAP ? low_s + GUARD_TICK_S : 0;
+    offline_s = w.saved && w.sta != WIFI_ST_CONNECTED && !w.ap_clients ? offline_s + GUARD_TICK_S : 0;
+    const char *why = now_ms() - gfdi_alive_ms > STUCK_S * 1000LL ? "sync task stuck" : low_s >= LOW_HEAP_S ? "out of memory" : offline_s >= OFFLINE_S ? "no Wi-Fi" : NULL;
+    if (!why) return;
+    printf("GUARD restart: %s, heap=%lu\n", why, (unsigned long)esp_get_free_heap_size());
+    esp_restart();
+}
+static void guard_start(void)
+{
+    gfdi_alive_ms = now_ms();
+    esp_timer_handle_t t; esp_timer_create_args_t a = { .callback = guard_cb, .name = "guard" };
+    ESP_ERROR_CHECK(esp_timer_create(&a, &t)); ESP_ERROR_CHECK(esp_timer_start_periodic(t, GUARD_TICK_S * 1000000LL));
+}
+static void print_mem(void)
+{
+    printf("MEM free=%lu lowest=%lu block=%u\n", (unsigned long)esp_get_free_heap_size(), (unsigned long)esp_get_minimum_free_heap_size(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    static const char *const names[] = { "gfdi", "cmd", "httpd", "nimble_host", "hook", "http", "answer", "ota", "wifi", "tiT", "sys_evt", "esp_timer" };
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        TaskHandle_t t = xTaskGetHandle(names[i]);      /* hook, http, answer and ota only exist while they work */
+        if (t) printf("TASK %s stack never used: %u\n", names[i], (unsigned)uxTaskGetStackHighWaterMark(t));
+    }
+}
+
+/* ---------------------------------------------------------------- a warning when uploads stop
+ * Once a day and by day, to every watch that is paired. Only one is connected at a time, so the others are visited: the
+ * target changes for a few minutes, without being saved, and back. That watch is synced too while it is there. */
+#define WARN_ID      4000000001u
+#define WARN_EVERY_S (24 * 3600)
+#define VISIT_MS     (5 * 60 * 1000)
+#define VISIT_AGAIN_MS (6 * 3600 * 1000LL)      /* for a watch that did not show up */
+static struct { uint8_t a[6]; uint32_t at, up; int64_t tried_ms; } warned[4];      /* at: unix, or 0 and up: uptime */
+static int64_t visit_until;             /* ms; 0 = the usual watch */
+static int64_t warn_look_ms;
+
+static uint32_t up_now(void) { return now_ms() / 1000; }
+static int warn_slot(const uint8_t *a)
+{
+    static const uint8_t none[6]; int i;
+    for (i = 0; i < 4; i++) if (!memcmp(warned[i].a, a, 6)) return i;
+    for (i = 0; i < 3 && memcmp(warned[i].a, none, 6); i++) { }
+    memset(&warned[i], 0, sizeof warned[i]); memcpy(warned[i].a, a, 6);
+    nvs_handle_t h; char k[16]; snprintf(k, sizeof k, "w%02x%02x%02x%02x%02x%02x", a[5], a[4], a[3], a[2], a[1], a[0]);
+    if (nvs_open("warn", NVS_READONLY, &h) == ESP_OK) { nvs_get_u32(h, k, &warned[i].at); nvs_close(h); }
+    return i;
+}
+static bool warn_due(int i)
+{
+    if (warned[i].up && up_now() - warned[i].up < WARN_EVERY_S) return false;
+    return !warned[i].at || !time_set || unix_now() - warned[i].at >= WARN_EVERY_S;
+}
+static void warn_done(int i)
+{
+    const uint8_t *a = warned[i].a; warned[i].up = up_now(); warned[i].at = time_set ? unix_now() : 0;
+    nvs_handle_t h; char k[16]; snprintf(k, sizeof k, "w%02x%02x%02x%02x%02x%02x", a[5], a[4], a[3], a[2], a[1], a[0]);
+    if (warned[i].at && nvs_open("warn", NVS_READWRITE, &h) == ESP_OK) { nvs_set_u32(h, k, warned[i].at); nvs_commit(h); nvs_close(h); }
+}
+static void go_to(const ble_addr_t *a) { target = *a; app_disconnect(); rescan(); }
+static void visit_end(void)
+{
+    visit_until = 0; ble_addr_t home;
+    printf("VISIT over\n");
+    if (target_str[0] && parse_addr(target_str, &home)) go_to(&home);
+}
+static void warn_tick(void)
+{
+    if (now_ms() < warn_look_ms || sync_running || live.active) return;
+    warn_look_ms = now_ms() + 5000;
+    if (visit_until && now_ms() > visit_until) { visit_end(); return; }
+    int h = hook_failing(), hour = (unix_now() + (int32_t)tz_offset) / 3600 % 24;
+    if (!h) { if (watch_serial) notify_remove(watch_serial, WARN_ID); if (visit_until) visit_end(); return; }
+    if (!have_target || (time_set && (hour < 8 || hour >= 21))) return;
+    int i = warn_slot(target.val);
+    if (watch_serial && notify_enabled() && warn_due(i)) {
+        uint32_t d; notify_t n = { .watch = watch_serial, .id = WARN_ID, .title = "Uploads have stopped" };
+        snprintf(n.body, sizeof n.body, "The Garmin bridge has not uploaded anything for %d hours. %d waiting. Check its Wi-Fi and the webhook.", h, hook_queue(&d));
+        stamp(&n); notify_add(&n); warn_done(i);
+        printf("WARN sent to watch %lu\n", (unsigned long)watch_serial);
+        if (visit_until) visit_until = now_ms() + 60 * 1000;            /* time to fetch the words */
+        else warn_look_ms = now_ms() + 60 * 1000;
+        return;
+    }
+    if (visit_until) return;
+    ble_addr_t peer[MYNEWT_VAL(BLE_STORE_MAX_BONDS)]; int np = 0;
+    if (ble_store_util_bonded_peers(peer, &np, MYNEWT_VAL(BLE_STORE_MAX_BONDS))) return;
+    for (int k = 0; k < np; k++) {
+        if (!memcmp(peer[k].val, target.val, 6)) continue;
+        int s = warn_slot(peer[k].val);
+        if (!warn_due(s) || (warned[s].tried_ms && now_ms() - warned[s].tried_ms < VISIT_AGAIN_MS)) continue;
+        warned[s].tried_ms = now_ms(); visit_until = now_ms() + VISIT_MS;
+        printf("VISIT another watch\n"); go_to(&peer[k]);
+        return;
+    }
+}
+
 static void gfdi_task(void *arg)
 {
     static ev_t ev;
     learn_stored();
     gfdi_decoder_init(&decoder, dec_buf, dec_tmp, sizeof dec_buf, on_frame, NULL);
     for (;;) {
+        gfdi_alive_ms = now_ms();
         if (ring_until && now_ms() >= ring_until) send_ring(false);
         if (xQueueReceive(evq, &ev, pdMS_TO_TICKS(500)) != pdTRUE) {
             if (conn_h == BLE_HS_CONN_HANDLE_NONE && now_ms() - last_rescan_ms > 15000) rescan();
@@ -899,6 +1015,7 @@ static void gfdi_task(void *arg)
             if (cur.active && now_ms() - cur.last_ms > 30000) { printf("SYNC_TIMEOUT %s\n", cur.name); file_done(false); }
             if (live.active && now_ms() > live.until) live_finish();
             if (!sync_running && !live.active) hook_tick();
+            warn_tick();
             continue;
         }
         switch (ev.kind) {
@@ -1082,6 +1199,7 @@ static void run_line(char *line)
     else if (!strcmp(line, "disc") && conn_h != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(conn_h, BLE_ERR_REM_USER_CONN_TERM);
     else if (!strncmp(line, "pbtest ", 7)) { char u[200]; sscanf(line + 7, "%199s", u); pbhttp_selftest(u, strstr(line, " post") != NULL); }
     else if (!strncmp(line, "oauthtest ", 10)) { char e[80]; printf("oauthtest %s\n", pbhttp_oauth_submit(line + 10, e, sizeof e) ? "sent" : e); }
+    else if (!strcmp(line, "mem")) print_mem();
     else if (!strcmp(line, "near")) { app_near_t n[8]; int c = app_nearby(n, 8); for (int i = 0; i < c; i++) printf("NEAR %s '%s' rssi=%d age=%us\n", n[i].addr, n[i].name, n[i].rssi, (unsigned)n[i].age_s); printf("NEAR_DONE %d disc_events=%lu\n", c, (unsigned long)disc_count); }
     else if (!strncmp(line, "target ", 7)) printf("target %s\n", app_set_target(line + 7) ? "ok" : "invalid");
     else if (!strncmp(line, "wifi ", 5)) wifi_mgr_serial(line + 5);
@@ -1166,6 +1284,7 @@ bool app_set_target(const char *addr)
     if (addr[0] && have_target && !strcasecmp(addr, target_str)) return true;
     app_disconnect();
     if (!addr[0]) have_target = false; else { target = a; have_target = true; }
+    visit_until = 0;
     strlcpy(target_str, addr, sizeof target_str);
     cfg_save_str("target", target_str);
     printf("target=%s\n", target_str);
@@ -1206,6 +1325,7 @@ void app_main(void)
     notify_set_legacy(cfg_legacy);
     pbhttp_load();
     storage_init();
+    sent_init();
     watches_load();
     hook_init();
     ESP_ERROR_CHECK(nimble_port_init());
@@ -1222,6 +1342,7 @@ void app_main(void)
     wifi_mgr_start();
     ota_start();
     webui_start();
+    guard_start();
     xTaskCreate(gfdi_task, "gfdi", 8192, NULL, 5, NULL);
     xTaskCreate(cmd_task, "cmd", 4096, NULL, 5, NULL);
 }

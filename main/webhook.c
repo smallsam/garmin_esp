@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "webhook.h"
+#include "sent.h"
 #include "watches.h"
 #include "fit.h"
 #include "app.h"
@@ -81,6 +82,9 @@ enum { Q_FILE, Q_HISTORY, Q_STATE, Q_TEST_FILES, Q_TEST_HEALTH };
 typedef struct { uint8_t what, tries; uint16_t idx; uint32_t serial, ts; char letter; uint8_t suffixed; uint16_t zero; } item_t;
 static item_t q[QMAX];
 static int qn; static uint32_t dropped;
+static bool lost;                       /* given up on something since the last delivery */
+static uint32_t ok_at, wait_from;       /* uptime of the last delivery, and since when something waits */
+#define FAILING_S (3 * 3600)
 static volatile bool running;
 static hook_log_t hlog[8]; static int hlog_n;
 
@@ -119,10 +123,11 @@ static void add(const item_t *n)
     for (int i = 0; i < qn; i++) if (same(&q[i], n) || (n->what == Q_STATE && q[i].what == Q_STATE && q[i].serial == n->serial)) at = i;
     if (at >= 0) { if (!same(&q[at], n)) q[at] = *n; }
     else {
-        if (qn == QMAX) { take_out(0); dropped++; }
+        if (qn == QMAX) { take_out(0); dropped++; lost = true; }
+        if (!qn) wait_from = uptime();
         q[qn] = *n; due[qn] = 0; qn++;
     }
-    save();
+    if (n->what != Q_STATE) save();     /* there is a new one with every sync: not worth wearing out the flash for */
     UNLOCK();
 }
 
@@ -133,6 +138,9 @@ void hook_init(void)
     if (nvs_open("hooks", NVS_READONLY, &h) != ESP_OK) return;
     if (nvs_get_blob(h, "queue", q, &n) == ESP_OK && n % sizeof *q == 0) qn = n / sizeof *q;
     nvs_close(h);
+    hook_t *c = malloc(sizeof *c);
+    for (int k = 0; c && k < HOOK_KINDS; k++) { hook_get(k, 0, c); lost |= c->mode == HOOK_OWN && c->gone; }
+    free(c);
     if (qn) printf("HOOK %d waiting\n", qn);
 }
 void hook_file(uint32_t serial, const char *name)
@@ -167,6 +175,13 @@ bool hook_waiting(const char *name)
     for (int i = 0; i < qn && !yes; i++) if (q[i].what <= Q_HISTORY) { name_of(&q[i], n); yes = !strcmp(n, name); }
     UNLOCK();
     return yes;
+}
+int hook_failing(void)
+{
+    LOCK();
+    uint32_t from = ok_at > wait_from ? ok_at : wait_from, s = uptime() - from; bool bad = (qn || lost) && s >= FAILING_S;
+    UNLOCK();
+    return bad ? s / 3600 : 0;
 }
 int hook_queue(uint32_t *d) { *d = dropped; return qn; }
 int hook_log(hook_log_t *out, int max)
@@ -352,19 +367,26 @@ static void deliver_due(void)
             ms = (esp_timer_get_time() - t0) / 1000;
             pbhttp_net_unlock();
         }
+        bool ok = http >= 200 && http < 300;
+        if (ok && it.what == Q_FILE) {          /* deliver() has seen to it that all of it was sent */
+            char name[32], path[96]; struct stat sb; name_of(&it, name); snprintf(path, sizeof path, STORE "/%s", name);
+            if (!stat(path, &sb)) sent_add(it.serial, name, sb.st_size);
+        }
         if (http == 410) { c->gone = true; hook_set(kind_of(&it), which, c); }
         LOCK();
         if (http != NOTHING_TO_SEND) log_add(&it, http, ms);
+        if (ok) { ok_at = uptime(); lost = false; }
+        if (http == 410) lost = true;
         if ((i = find(&it)) >= 0) {
             if ((http >= 200 && http < 300) || http == 410 || http == NOTHING_TO_SEND || it.what >= Q_TEST_FILES) take_out(i);
             else {
                 uint32_t wait = WAIT[q[i].tries < TRIES - 1 ? q[i].tries : TRIES - 2]; wait += esp_random() % (wait / 5 + 1);
                 if (retry_after > wait) wait = retry_after < 86400 ? retry_after : 86400;
                 due[i] = uptime() + wait;
-                if (++q[i].tries >= TRIES) { take_out(i); dropped++; }
+                if (++q[i].tries >= TRIES) { take_out(i); dropped++; lost = true; }
                 if (http == NO_CONNECTION || http == 408 || http == 429 || http >= 500) hold(kind_of(&it), which, uptime() + wait);
             }
-            save();
+            if (it.what != Q_STATE) save();
         }
         UNLOCK();
     }

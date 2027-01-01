@@ -25,5 +25,7 @@ void hook_state(uint32_t serial);                        /* queue the current st
 bool hook_test(hook_kind_t k, uint32_t serial);
 bool hook_waiting(const char *name);                     /* the file is still needed for a delivery */
 void hook_tick(void);                                    /* call now and then; starts deliveries that are due */
+/* Hours since something was last delivered, if that is too long and something waits or was given up; otherwise 0 */
+int  hook_failing(void);
 int  hook_queue(uint32_t *dropped);                      /* how many wait; dropped since the start */
 int  hook_log(hook_log_t *out, int max);                 /* newest first */

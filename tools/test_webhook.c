@@ -1,18 +1,21 @@
 /* Runs main/webhook.c against a scripted endpoint. Needs a directory with synced FIT files, among them a_*.fit and m_*.fit.
  *   M=$IDF_PATH/components/mbedtls/mbedtls
  *   cc -Wall -fsanitize=address,undefined -DSTORE='"/tmp/fits"' -DMBEDTLS_CONFIG_FILE='"mbedtls_host.h"' -Itools/host -Imain -I$M/include -o /tmp/test_webhook tools/test_webhook.c \
- *     main/webhook.c main/watches.c main/health.c main/fit.c $M/library/{sha1,sha256,md,base64,platform_util,constant_time}.c
+ *     main/webhook.c main/sent.c main/watches.c main/health.c main/fit.c $M/library/{sha1,sha256,md,base64,platform_util,constant_time}.c
  *   /tmp/test_webhook [OUTDIR]        with OUTDIR, every request is written there as N.headers and N.body */
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "shim.h"
 #include "app.h"
 #include "fit.h"
 #include "pbhttp.h"
 #include "watches.h"
 #include "webhook.h"
+#include "sent.h"
 #include "wifi_mgr.h"
 
 static int fails;
@@ -89,7 +92,7 @@ int main(int argc, char **argv)
 {
     if (argc > 1) outdir = argv[1];
     char act[2][32] = { "" }, mon[32] = ""; long big = 0; uint32_t A = 0, B = 12345; int na = 0;
-    watches_load(); hook_init();
+    unlink(STORE "/SENT"); sent_init(); watches_load(); hook_init();
     DIR *d = opendir(STORE); struct dirent *e; watch_t w = { 0 }; health_found_t f;
     while (d && (e = readdir(d))) {
         char p[400]; snprintf(p, sizeof p, STORE "/%s", e->d_name); fit_id_t id;
@@ -116,6 +119,8 @@ int main(int argc, char **argv)
     timed = false; check("waits for the time", tick() == 0); timed = true;
     check("file delivered", tick() == 1 && waiting() == 0 && !strcmp(last_type, "application/vnd.ant.fit"));
     char id1[80]; strcpy(id1, last_id);
+    struct stat sb; char ap[200]; snprintf(ap, sizeof ap, STORE "/%s", act[0]); stat(ap, &sb);
+    check("it is on record as received", sent_has(A, act[0], sb.st_size) && !sent_has(A, act[0], sb.st_size + 1) && !sent_has(B, act[0], sb.st_size) && !sent_has(A, act[1], sb.st_size));
 
     /* endpoints per watch */
     hook_t mine = own; strcpy(mine.url, "http://b.example/"); mine.secret[0] = 0;
@@ -137,7 +142,8 @@ int main(int argc, char **argv)
     other.walk = 1; hook_state(B); w.steps_at += 60; watches_put(&w); hook_state(A);
     check("a newer state replaces the one that waits", waiting() == 4);
     check("only what is new is tried before its time", tick() == 1 && tick() == 0 && waiting() == 4);
-    hook_init(); check("the queue is there after a restart", waiting() == 4);
+    hook_init(); check("files are there after a restart, states come again with the next sync", waiting() == 2);
+    hook_state(A); hook_state(B);
     status_now = 200; clock_s += 10; hook_set(HOOK_FILES, 0, &own); int n = tick();
     check("all delivered in the end", n == 4 && waiting() == 0 && given_up() == 0);
     hook_file(A, act[0]); tick(); check("a file keeps its id", !strcmp(last_id, id1));
@@ -163,5 +169,25 @@ int main(int argc, char **argv)
     online = false; for (int i = 0; i < 130; i++) { char p[32]; snprintf(p, sizeof p, "a_%08x_0001.fit", i + 1); hook_file(A, p); }
     check("a full queue drops the oldest", waiting() == 128 && given_up() == 4 && !hook_waiting("a_00000001_0001.fit") && hook_waiting("a_00000082_0001.fit"));
     check("no connection left open", open_clients == 0);
+
+    /* uploads that fail for long */
+    online = true; status_now = 200; clock_s += 400000; hook_file(A, act[0]); for (int i = 0; i < 5; i++) tick();
+    check("nothing is wrong when all is delivered", waiting() == 0 && !hook_failing());
+    clock_s += 400000; check("nor when there was nothing to do for days", !hook_failing());
+    status_now = 503; hook_file(A, act[1]); tick(); clock_s += 3600; tick(); check("an hour is not long", !hook_failing());
+    clock_s += 3 * 3600; tick(); check("four hours are", hook_failing() == 4);
+    snprintf(ap, sizeof ap, STORE "/%s", mon); stat(ap, &sb);
+    status_now = 400; hook_file(A, mon); tick(); check("a refused file is not on record", !sent_has(A, mon, sb.st_size));
+    for (int i = 0; i < 40; i++) { clock_s += 180000; tick(); } check("also after giving up", waiting() == 0 && hook_failing() > 4);
+    status_now = 200; hook_file(A, act[1]); tick(); check("until something arrives", !hook_failing());
+    online = false; hook_file(A, act[1]); clock_s += 4 * 3600; check("no network counts as well", tick() == 0 && hook_failing() == 4);
+
+    /* the record: long, and after a power cut */
+    for (unsigned i = 1; i <= 600; i++) { char p[32]; snprintf(p, sizeof p, "s_%08x_%04x.fit", i, i); sent_add(B, p, i); }
+    stat(STORE "/SENT", &sb); check("the record stays short and keeps the newest", sb.st_size <= 512 * 16 && sent_has(B, "s_00000258_0258.fit", 600) && sent_has(B, "s_00000258_0258_00003039.fit", 600) && !sent_has(B, "s_00000001_0001.fit", 1));
+    FILE *cut = fopen(STORE "/SENT", "ab"); fwrite("xyz", 1, 3, cut); fclose(cut); sent_init(); sent_add(B, "m_00000001_0001.fit", 7);
+    check("half an entry does no harm", sent_has(B, "m_00000001_0001.fit", 7) && sent_has(B, "s_00000258_0258.fit", 600));
+    rename(STORE "/SENT", STORE "/SENT.NEW"); sent_init(); check("nor does a cut while it is shortened", sent_has(B, "m_00000001_0001.fit", 7));
+    unlink(STORE "/SENT");
     return fails != 0;
 }
