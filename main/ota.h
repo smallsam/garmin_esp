@@ -19,3 +19,5 @@ void ota_start(void);
 void ota_info(ota_info_t *out);
 /* Look for a new release, and install it if `install`. False if an update is already in progress. */
 bool ota_request(bool install);
+/* Installs the release with this tag, newer or not, prereleases too: for test builds. */
+bool ota_install_tag(const char *tag);

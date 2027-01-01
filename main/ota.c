@@ -134,14 +134,19 @@ static void restart(void)
 }
 
 /* ------------------------------------------------------------ scheduling */
-typedef enum { JOB_CHECK, JOB_INSTALL, JOB_AUTO } job_t;
+typedef enum { JOB_CHECK, JOB_INSTALL, JOB_AUTO, JOB_TAG } job_t;
+static char want_tag[32];            /* for JOB_TAG; written while no task runs */
 
 static void ota_task(void *arg)
 {
     job_t job = (job_t)(intptr_t)arg;
     bool ok = pbhttp_net_lock(35000), done = false;     /* one TLS session at a time: there is not enough heap for two */
     if (!ok) fail("Busy with a web request from the watch");
-    else {
+    else if (job == JOB_TAG) {
+        set_state(OTA_DOWNLOADING);
+        ok = done = install(want_tag);
+        pbhttp_net_unlock();
+    } else {
         ok = check();
         /* only this task writes st.latest and st.kind, so they can be read without the lock */
         if (ok && st.kind != UPD_NONE && (job == JOB_INSTALL || (job == JOB_AUTO && st.kind == UPD_AUTO && !st.rolled_back))) {
@@ -157,10 +162,11 @@ static void ota_task(void *arg)
     vTaskDelete(NULL);
 }
 
-static bool launch(job_t job)
+static bool launch(job_t job, const char *tag)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
     bool ok = st.state == OTA_IDLE;
+    if (ok && tag) strlcpy(want_tag, tag, sizeof want_tag);
     if (ok) { st.state = OTA_CHECKING; st.percent = 0; st.error[0] = 0; }
     xSemaphoreGive(lock);
     if (ok && xTaskCreate(ota_task, "ota", 8192, (void *)(intptr_t)job, 3, NULL) != pdPASS) {
@@ -169,7 +175,13 @@ static bool launch(job_t job)
     }
     return ok;
 }
-bool ota_request(bool inst) { return launch(inst ? JOB_INSTALL : JOB_CHECK); }
+bool ota_request(bool inst) { return launch(inst ? JOB_INSTALL : JOB_CHECK, NULL); }
+bool ota_install_tag(const char *tag)
+{
+    size_t n = strlen(tag);
+    if (tag[0] != 'v' || n >= sizeof want_tag || strspn(tag, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-") != n) return false;
+    return launch(JOB_TAG, tag);
+}
 
 static void confirm_image(bool on)
 {
@@ -192,7 +204,7 @@ static void tick(void *arg)
     if (unconfirmed) { confirm_image(on); return; }
     app_status_t a; app_get_status(&a);
     xSemaphoreTake(lock, portMAX_DELAY); bool due = up_s() >= next_check_s; xSemaphoreGive(lock);
-    if (due && on && a.cfg_auto_update && !a.sync_running) launch(JOB_AUTO);
+    if (due && on && a.cfg_auto_update && !a.sync_running) launch(JOB_AUTO, NULL);
 }
 
 void ota_info(ota_info_t *out)

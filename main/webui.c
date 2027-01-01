@@ -10,6 +10,7 @@
 #include "wifi_mgr.h"
 #include "pbhttp.h"
 #include "ota.h"
+#include "netlog.h"
 #include "fit.h"
 #include "watches.h"
 #include "webhook.h"
@@ -93,7 +94,7 @@ static esp_err_t h_status(httpd_req_t *r)
     cJSON *j = cJSON_CreateObject();
     cJSON_AddStringToObject(j, "fw", ota_running_version());
     cJSON_AddNumberToObject(j, "uptime", esp_timer_get_time() / 1000000);
-    cJSON_AddNumberToObject(j, "heap", esp_get_free_heap_size());
+    cJSON_AddNumberToObject(j, "heap", esp_get_free_heap_size()); cJSON_AddNumberToObject(j, "heap_min", esp_get_minimum_free_heap_size());
     cJSON *wa = cJSON_AddObjectToObject(j, "watch");
     cJSON_AddBoolToObject(wa, "connected", s.ble_connected);
     cJSON_AddBoolToObject(wa, "ready", s.gfdi_ready && s.init_done);
@@ -110,7 +111,7 @@ static esp_err_t h_status(httpd_req_t *r)
     cJSON_AddNumberToObject(sy, "off", s.cur_off); cJSON_AddNumberToObject(sy, "size", s.cur_size);
     cJSON_AddNumberToObject(sy, "last", s.last_sync_unix);
     cJSON *cf = cJSON_AddObjectToObject(j, "cfg");
-    cJSON_AddBoolToObject(cf, "legacy", s.cfg_legacy); cJSON_AddBoolToObject(cf, "health", s.cfg_health);
+    cJSON_AddBoolToObject(cf, "legacy", s.cfg_legacy); cJSON_AddBoolToObject(cf, "health", s.cfg_health); cJSON_AddBoolToObject(cf, "netdebug", s.cfg_net_debug);
     cJSON_AddBoolToObject(cf, "archive", s.cfg_archive); cJSON_AddBoolToObject(cf, "alltypes", s.cfg_all_types); cJSON_AddBoolToObject(cf, "autodump", s.cfg_auto_dump); cJSON_AddBoolToObject(cf, "autoupdate", s.cfg_auto_update);
     cJSON *tm = cJSON_AddObjectToObject(j, "time");
     cJSON_AddBoolToObject(tm, "set", s.time_set); cJSON_AddNumberToObject(tm, "unix", s.unix_now); cJSON_AddNumberToObject(tm, "tz", (int32_t)s.tz_offset);
@@ -319,7 +320,7 @@ static esp_err_t h_config(httpd_req_t *r)
     cJSON *j = read_json(r);
     if (!j) return send_ok(r, false, "bad json");
     const char *k = jstr(j, "key");
-    if (strcmp(k, "archive") && strcmp(k, "alltypes") && strcmp(k, "autodump") && strcmp(k, "autoupdate") && strcmp(k, "legacy") && strcmp(k, "health")) { cJSON_Delete(j); return send_ok(r, false, "unknown key"); }
+    if (strcmp(k, "archive") && strcmp(k, "alltypes") && strcmp(k, "autodump") && strcmp(k, "autoupdate") && strcmp(k, "legacy") && strcmp(k, "health") && strcmp(k, "netdebug")) { cJSON_Delete(j); return send_ok(r, false, "unknown key"); }
     app_set_config(k, jbool(j, "value")); cJSON_Delete(j);
     return send_ok(r, true, NULL);
 }
@@ -368,6 +369,41 @@ static esp_err_t h_notify_delete(httpd_req_t *r)
     app_notify_remove(strtoul(id, NULL, 10));
     return send_ok(r, true, NULL);
 }
+/* ------------------------------------------------------------ debugging: only if switched on, as there is no login */
+static bool debug_off(httpd_req_t *r)
+{
+    app_status_t s; app_get_status(&s);
+    if (s.cfg_net_debug) return false;
+    httpd_resp_set_status(r, "403 Forbidden"); httpd_resp_sendstr(r, "Turn on Settings > Debugging over Wi-Fi");
+    return true;
+}
+/* GET /api/log?since=N: the log from there on, and a last line "#next=N" for the next call */
+static esp_err_t h_log(httpd_req_t *r)
+{
+    if (debug_off(r)) return ESP_OK;
+    char q[32] = "", v[12] = "", b[128]; size_t n;
+    if (httpd_req_get_url_query_str(r, q, sizeof q) == ESP_OK) httpd_query_key_value(q, "since", v, sizeof v);
+    uint32_t pos = strtoul(v, NULL, 10);
+    httpd_resp_set_type(r, "text/plain; charset=utf-8");
+    for (int i = 0; i < 80 && (n = netlog_read(&pos, b, sizeof b)); i++) if (httpd_resp_send_chunk(r, b, n) != ESP_OK) return ESP_FAIL;
+    snprintf(b, sizeof b, "\n#next=%lu", (unsigned long)pos);
+    httpd_resp_sendstr_chunk(r, b);
+    return httpd_resp_sendstr_chunk(r, NULL);
+}
+/* POST /api/command: the body is a console command. Other web sites cannot set the header, so they cannot send any. */
+static esp_err_t h_command(httpd_req_t *r)
+{
+    if (debug_off(r)) return ESP_OK;
+    char line[256]; int n = 0, c;
+    if (!httpd_req_get_hdr_value_len(r, "X-Garmin-ESP")) return send_ok(r, false, "header X-Garmin-ESP is missing");
+    if (r->content_len >= sizeof line) return send_ok(r, false, "too long");
+    while (n < (int)r->content_len && (c = httpd_req_recv(r, line + n, r->content_len - n)) > 0) n += c;
+    if (n < (int)r->content_len) return ESP_FAIL;
+    line[n] = 0; line[strcspn(line, "\r\n")] = 0;
+    bool ok = app_console(line);
+    return send_ok(r, ok, ok ? NULL : "out of memory");
+}
+
 static void reboot_cb(void *a) { esp_restart(); }
 static esp_err_t h_reboot(httpd_req_t *r)
 {
@@ -498,6 +534,8 @@ void webui_start(void)
     ROUTE("/api/notify", HTTP_POST, h_notify);
     ROUTE("/api/notify", HTTP_DELETE, h_notify_delete);
     ROUTE("/api/reboot", HTTP_POST, h_reboot);
+    ROUTE("/api/log", HTTP_GET, h_log);
+    ROUTE("/api/command", HTTP_POST, h_command);
     ROUTE("/api/update", HTTP_GET, h_update_get);
     ROUTE("/api/update/check", HTTP_POST, h_update_check);
     ROUTE("/api/update/install", HTTP_POST, h_update_install);
