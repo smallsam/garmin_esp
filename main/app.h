@@ -30,6 +30,8 @@ void app_unbond(void);
 void app_set_config(const char *key, bool value);   /* archive | alltypes | autodump | autoupdate | legacy | health */
 bool app_set_target(const char *addr);               /* "aa:bb:cc:dd:ee:ff" or "" to clear */
 int  app_nearby(app_near_t *out, int max);
+/* The last answer from the watch: its id, or false if there was none since the start. */
+bool app_notify_answer(uint32_t *id, char answer[12]);
 bool app_notify(const notify_t *n);   /* false if the watch is not there to show it */
 void app_notify_remove(uint32_t id);
 void app_set_time(uint32_t unix_utc, int32_t tz_offset_s, bool set_tz);

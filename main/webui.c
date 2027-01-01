@@ -334,6 +334,18 @@ static esp_err_t h_time(httpd_req_t *r)
 }
 /* {"id":1,"title":"…","body":"…","yes":"Done","no":"Not yet","reply":"https://…"}: shows it on the watch, and posts the
  * answer to "reply". ok is false when the watch is not there, so that the sender can try another way. */
+static esp_err_t h_notify_get(httpd_req_t *r)
+{
+    app_status_t s; app_get_status(&s);
+    cJSON *j = cJSON_CreateObject(); uint32_t id; char answer[12];
+    cJSON_AddBoolToObject(j, "connected", s.init_done); cJSON_AddBoolToObject(j, "ready", s.init_done && s.notify_ready);
+    cJSON_AddStringToObject(j, "buttons", s.notify_style);
+    if (app_notify_answer(&id, answer)) {
+        cJSON *a = cJSON_AddObjectToObject(j, "answer");
+        cJSON_AddNumberToObject(a, "id", id); cJSON_AddStringToObject(a, "answer", answer);
+    }
+    return send_json(r, j);
+}
 static esp_err_t h_notify(httpd_req_t *r)
 {
     cJSON *j = read_json(r);
@@ -481,6 +493,7 @@ void webui_start(void)
     ROUTE("/api/watch/unbond", HTTP_POST, h_unbond);
     ROUTE("/api/config", HTTP_POST, h_config);
     ROUTE("/api/time", HTTP_POST, h_time);
+    ROUTE("/api/notify", HTTP_GET, h_notify_get);
     ROUTE("/api/notify", HTTP_POST, h_notify);
     ROUTE("/api/notify", HTTP_DELETE, h_notify_delete);
     ROUTE("/api/reboot", HTTP_POST, h_reboot);
