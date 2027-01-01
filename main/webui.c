@@ -9,6 +9,7 @@
 #include "app.h"
 #include "wifi_mgr.h"
 #include "pbhttp.h"
+#include "ota.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -18,8 +19,6 @@
 
 extern const char index_html_start[] asm("_binary_index_html_start");
 extern const char index_html_end[]   asm("_binary_index_html_end");
-
-#define FW_VERSION "0.4.0"
 
 /* ------------------------------------------------------------ helpers */
 static esp_err_t send_json(httpd_req_t *r, cJSON *j)
@@ -89,7 +88,7 @@ static esp_err_t h_status(httpd_req_t *r)
     app_status_t s; app_get_status(&s);
     wifi_info_t w; wifi_mgr_info(&w);
     cJSON *j = cJSON_CreateObject();
-    cJSON_AddStringToObject(j, "fw", FW_VERSION);
+    cJSON_AddStringToObject(j, "fw", ota_running_version());
     cJSON_AddNumberToObject(j, "uptime", esp_timer_get_time() / 1000000);
     cJSON_AddNumberToObject(j, "heap", esp_get_free_heap_size());
     cJSON *wa = cJSON_AddObjectToObject(j, "watch");
@@ -109,7 +108,7 @@ static esp_err_t h_status(httpd_req_t *r)
     cJSON_AddNumberToObject(sy, "last", s.last_sync_unix);
     cJSON *cf = cJSON_AddObjectToObject(j, "cfg");
     cJSON_AddBoolToObject(cf, "legacy", s.cfg_legacy);
-    cJSON_AddBoolToObject(cf, "archive", s.cfg_archive); cJSON_AddBoolToObject(cf, "alltypes", s.cfg_all_types); cJSON_AddBoolToObject(cf, "autodump", s.cfg_auto_dump);
+    cJSON_AddBoolToObject(cf, "archive", s.cfg_archive); cJSON_AddBoolToObject(cf, "alltypes", s.cfg_all_types); cJSON_AddBoolToObject(cf, "autodump", s.cfg_auto_dump); cJSON_AddBoolToObject(cf, "autoupdate", s.cfg_auto_update);
     cJSON *tm = cJSON_AddObjectToObject(j, "time");
     cJSON_AddBoolToObject(tm, "set", s.time_set); cJSON_AddNumberToObject(tm, "unix", s.unix_now); cJSON_AddNumberToObject(tm, "tz", (int32_t)s.tz_offset);
     cJSON *wf = cJSON_AddObjectToObject(j, "wifi");
@@ -207,7 +206,7 @@ static esp_err_t h_config(httpd_req_t *r)
     cJSON *j = read_json(r);
     if (!j) return send_ok(r, false, "bad json");
     const char *k = jstr(j, "key");
-    if (strcmp(k, "archive") && strcmp(k, "alltypes") && strcmp(k, "autodump") && strcmp(k, "legacy")) { cJSON_Delete(j); return send_ok(r, false, "unknown key"); }
+    if (strcmp(k, "archive") && strcmp(k, "alltypes") && strcmp(k, "autodump") && strcmp(k, "autoupdate") && strcmp(k, "legacy")) { cJSON_Delete(j); return send_ok(r, false, "unknown key"); }
     app_set_config(k, jbool(j, "value")); cJSON_Delete(j);
     return send_ok(r, true, NULL);
 }
@@ -250,6 +249,29 @@ static esp_err_t h_reboot(httpd_req_t *r)
     esp_timer_create(&a, &t); esp_timer_start_once(t, 500000);
     return send_ok(r, true, NULL);
 }
+
+/* ------------------------------------------------------------ firmware update */
+static esp_err_t h_update_get(httpd_req_t *r)
+{
+    static const char *states[] = { "idle", "checking", "downloading", "restarting" }, *kinds[] = { "none", "auto", "manual" };
+    ota_info_t o; ota_info(&o);
+    cJSON *j = cJSON_CreateObject();
+    cJSON_AddStringToObject(j, "running", ota_running_version());
+    cJSON_AddStringToObject(j, "state", states[o.state]); cJSON_AddNumberToObject(j, "percent", o.percent);
+    cJSON_AddStringToObject(j, "latest", o.latest); cJSON_AddStringToObject(j, "kind", kinds[o.kind]);
+    cJSON_AddBoolToObject(j, "rolled_back", o.rolled_back);
+    cJSON_AddStringToObject(j, "error", o.error); cJSON_AddNumberToObject(j, "age", o.checked_age_s);
+    return send_json(r, j);
+}
+static esp_err_t update_request(httpd_req_t *r, bool install)
+{
+    wifi_info_t w; wifi_mgr_info(&w);
+    if (w.sta != WIFI_ST_CONNECTED) return send_ok(r, false, "Not connected to Wi-Fi");
+    bool ok = ota_request(install);
+    return send_ok(r, ok, ok ? NULL : "An update is already in progress");
+}
+static esp_err_t h_update_check(httpd_req_t *r) { return update_request(r, false); }
+static esp_err_t h_update_install(httpd_req_t *r) { return update_request(r, true); }
 
 /* ------------------------------------------------------------ wifi */
 static esp_err_t h_wifi_scan(httpd_req_t *r)
@@ -345,6 +367,9 @@ void webui_start(void)
     ROUTE("/api/notify", HTTP_POST, h_notify);
     ROUTE("/api/notify", HTTP_DELETE, h_notify_delete);
     ROUTE("/api/reboot", HTTP_POST, h_reboot);
+    ROUTE("/api/update", HTTP_GET, h_update_get);
+    ROUTE("/api/update/check", HTTP_POST, h_update_check);
+    ROUTE("/api/update/install", HTTP_POST, h_update_install);
     ROUTE("/api/oauth", HTTP_GET, h_oauth_get);
     ROUTE("/api/oauth", HTTP_POST, h_oauth_post);
     ROUTE("/api/proxy", HTTP_GET, h_proxy_get);

@@ -14,7 +14,7 @@ typedef struct {
     uint32_t last_sync_unix;
     bool notify_ready;                  /* the watch takes notifications */
     const char *notify_style;           /* which buttons it turned out to know: unknown | named | accept */
-    bool cfg_legacy, cfg_archive, cfg_all_types, cfg_auto_dump;
+    bool cfg_legacy, cfg_archive, cfg_all_types, cfg_auto_dump, cfg_auto_update;
     char target[18];
     bool time_set;
     uint32_t unix_now, tz_offset;
@@ -27,7 +27,7 @@ void app_command(const char *cmd);              /* same text commands as the ser
 void app_enter_pin(uint32_t pin);
 void app_disconnect(void);
 void app_unbond(void);
-void app_set_config(const char *key, bool value);   /* archive | alltypes | autodump | legacy */
+void app_set_config(const char *key, bool value);   /* archive | alltypes | autodump | autoupdate | legacy */
 bool app_set_target(const char *addr);               /* "aa:bb:cc:dd:ee:ff" or "" to clear */
 int  app_nearby(app_near_t *out, int max);
 bool app_notify(const notify_t *n);   /* false if the watch is not there to show it */

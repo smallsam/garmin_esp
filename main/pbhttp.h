@@ -8,6 +8,9 @@ void pbhttp_handle(uint16_t req, const uint8_t *smart, size_t len);
 void pbhttp_answer(const char *url, uint32_t id, const char *answer);
 void pbhttp_load(void);
 #include <stdbool.h>
+/* Hold off web requests while something else (OTA) needs the memory for a TLS session. */
+bool pbhttp_net_lock(uint32_t timeout_ms);
+void pbhttp_net_unlock(void);
 void pbhttp_selftest(const char *url, bool post);
 /* implemented in main.c; takes ownership of buf (malloc'ed) */
 void gfdi_send_pb_response(uint16_t req, uint8_t *buf, size_t len);
