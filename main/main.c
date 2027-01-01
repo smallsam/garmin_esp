@@ -189,6 +189,7 @@ static void storage_init(void)
     esp_err_t r = esp_vfs_spiffs_register(&c);
     size_t total = 0, used = 0;
     if (r == ESP_OK) esp_spiffs_info("storage", &total, &used);
+    unlink("/spiffs/PART");                     /* left by a power cut */
     printf("STORAGE mount=%s total=%u used=%u\n", esp_err_to_name(r), (unsigned)total, (unsigned)used);
 }
 
@@ -264,7 +265,6 @@ static struct {
 } cur;
 static bool sync_running;
 static int stat_ok, stat_fail, stat_skip;
-static bool monitor_gap;        /* a monitoring file is missing in this run: do not mark later ones as seen */
 static uint16_t watch_product;
 static uint32_t state_at, state_of;     /* how recent the state was that the webhook got last, and of which watch */
 static uint32_t watch_serial;   /* unit id of the connected watch, 0 until it has introduced itself */
@@ -297,6 +297,8 @@ static long stored_size(const entry_t *e)       /* -1: not here */
     return stat(path, &st) == 0 ? (long)st.st_size : -1;
 }
 static bool have_file(const entry_t *e) { return stored_size(e) == (long)e->size; }
+/* A file is downloaded under this name, and only takes its place, and that of a damaged one, when it is complete. */
+#define PART_FILE "/spiffs/PART"
 /* What is in the flash has to be what came from the watch: the CRC of the transfer says nothing about the writing. */
 static bool stored_well(const char *path, uint32_t size, uint16_t crc)
 {
@@ -319,7 +321,6 @@ static void on_new_file(const char *name, const entry_t *e)
     if (id.product) w.product = id.product;
     uint32_t walk = w.walk, run = w.run; int32_t day = w.day;
     bool ok = (e->sub == 4 || e->sub == 32) && health_ingest(path, &w, &found);
-    if (e->sub == 32 && e->ts > w.mon_seen && !monitor_gap) w.mon_seen = e->ts;
     watches_put(&w);
     hook_file(id.serial, name);
     /* each sync cuts a new monitoring file, which begins with the count so far: that alone is no news */
@@ -341,10 +342,9 @@ static void make_room(void)
         if (!name[0]) break;
         strlcpy(last, name + 2, 14);            /* "45974fd2_008f": the index tells the two kinds of one time apart */
         char p[64]; snprintf(p, sizeof p, "/spiffs/%s", name);
-        fit_id_t id; struct stat st; watch_t w;
+        fit_id_t id; struct stat st;
         if (stat(p, &st) || !fit_read_id(p, &id) || hook_waiting(name)) continue;
         if (!sent_has(id.serial, name, st.st_size)) { if (queued < 10) { hook_file(id.serial, name); queued++; } continue; }
-        if (name[0] == 'm' && watches_get(id.serial, &w) && strtoul(name + 2, NULL, 16) > w.mon_seen) continue;
         if (unlink(p) == 0) { gone++; printf("ROOM %s deleted, the webhook has it\n", name); }
         esp_spiffs_info("storage", &total, &used);
         vTaskDelay(1);
@@ -439,6 +439,14 @@ static void sync_finish(const char *why)
     }
 }
 
+enum { TR_OK, TR_RESEND, TR_ABORT, TR_CRC, TR_OFFSET };     /* our answer to a chunk */
+static uint32_t finished;               /* size of the transfer that was completed last: its last chunk may come again */
+static void transfer_ack(uint8_t status, uint32_t off)
+{
+    uint8_t b[24]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_RESPONSE);
+    gfdi_put16(&m, GFDI_FILE_TRANSFER_DATA); gfdi_put8(&m, ST_ACK); gfdi_put8(&m, status); gfdi_put32(&m, off);
+    send_gfdi(b, gfdi_msg_finish(&m));
+}
 static void request_download(uint16_t idx)
 {
     uint8_t b[32]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_DOWNLOAD_REQUEST);
@@ -452,8 +460,9 @@ static void file_done(bool ok)
     if (cur.is_dir && !ok) { stat_fail++; sync_finish("no directory"); return; }
     if (!cur.is_dir) {
         char path[64]; snprintf(path, sizeof path, "/spiffs/%s", cur.name);
-        if (ok && !stored_well(path, cur.size, cur.crc)) { ok = false; printf("FILE_BAD %s is not in flash as it was sent\n", cur.name); }
-        if (!ok) { unlink(path); stat_fail++; if (cur.e.sub == 32) monitor_gap = true; printf("FILE_FAIL %s\n", cur.name); }
+        if (ok && !stored_well(PART_FILE, cur.size, cur.crc)) { ok = false; printf("FILE_BAD %s is not in flash as it was sent\n", cur.name); }
+        if (ok) { unlink(path); if (rename(PART_FILE, path)) { ok = false; printf("rename failed %s\n", path); } }
+        if (!ok) { unlink(PART_FILE); stat_fail++; printf("FILE_FAIL %s\n", cur.name); }
         else {
             stat_ok++; printf("FILE_OK %s size=%lu crc=%04x\n", cur.name, (unsigned long)cur.size, cur.crc);
             if (cfg_auto_dump) dump_file(cur.name);
@@ -486,7 +495,7 @@ static void download_next(void)
 static void start_sync(void)
 {
     if (sync_running || !init_done) { printf("sync: %s\n", sync_running ? "already running" : "not initialised"); return; }
-    sync_running = true; monitor_gap = false; q_head = q_tail = 0; stat_ok = stat_fail = stat_skip = 0;
+    sync_running = true; q_head = q_tail = 0; stat_ok = stat_fail = stat_skip = 0;
     memset(&cur, 0, sizeof cur);
     cur.active = true; cur.is_dir = true; cur.last_ms = now_ms(); strcpy(cur.name, "DIRECTORY");
     printf("SYNC_START\n");
@@ -502,13 +511,11 @@ static int by_age(const void *a, const void *b)
 }
 static void parse_directory(const uint8_t *d, size_t n)
 {
-    watch_t me = { 0 }; watches_get(watch_serial, &me);
     printf("DIRECTORY %u bytes, %u entries\n", (unsigned)n, (unsigned)(n / 16));
     for (size_t i = 0; i + 16 <= n; i += 16) {
         entry_t e = { .idx = rd16(d + i), .dtype = d[i + 2], .sub = d[i + 3], .size = rd32(d + i + 8), .ts = rd32(d + i + 12) };
         uint16_t number = rd16(d + i + 4); uint8_t sflags = d[i + 6], fflags = d[i + 7];
         bool w = wanted(e.dtype, e.sub);
-        if (w && e.sub == 32 && e.ts <= me.mon_seen && (stored_size(&e) < 0 || have_file(&e))) w = false;     /* a damaged one is fetched again */
         bool have = w && have_file(&e);
         if (w && !have && stored_size(&e) < 0) { char name[40]; entry_name(&e, name, sizeof name); have = sent_has(watch_serial, name, e.size); }     /* deleted to make room */
         if (!w || have) netlog_mute(true);          /* the whole list would push everything else out of the log */
@@ -517,7 +524,7 @@ static void parse_directory(const uint8_t *d, size_t n)
         netlog_mute(false);
         if (have) { stat_skip++; w = false; }
         if (w && q_tail - q_head < 128) queue_[q_tail++ % 128] = e;
-        else if (w) monitor_gap = resync_pending = true;       /* the rest in another run */
+        else if (w) resync_pending = true;       /* the rest in another run */
     }
     qsort(queue_, q_tail, sizeof *queue_, by_age);              /* q_head is 0 here */
 }
@@ -526,13 +533,17 @@ static void on_download_response(const uint8_t *p, size_t n)
 {
     /* p: status, dlstatus, size(4) */
     if (!cur.active) return;
-    if (n < 2 || p[0] != ST_ACK || p[1] != 0 || n < 6) { printf("DOWNLOAD_REFUSED %s status=%d dl=%d\n", cur.name, n ? p[0] : -1, n > 1 ? p[1] : -1); file_done(false); return; }
+    if (n < 2 || p[0] != ST_ACK || p[1] != 0 || n < 6) {
+        printf("DOWNLOAD_REFUSED %s status=%d dl=%d\n", cur.name, n ? p[0] : -1, n > 1 ? p[1] : -1);
+        /* 1 and 2 are about this file. Anything else would be the same for the next: the watch is still busy with an earlier one */
+        if (n > 1 && (p[1] == 1 || p[1] == 2)) file_done(false); else { stat_fail++; sync_finish("watch busy"); }
+        return;
+    }
     cur.size = rd32(p + 2); cur.off = 0; cur.crc = 0; cur.got_resp = true; cur.last_ms = now_ms();
     if (cur.is_dir) { cur.dir = malloc(cur.size ? cur.size : 1); if (!cur.dir) { sync_finish("oom"); return; } }
     else {
-        char path[64]; snprintf(path, sizeof path, "/spiffs/%s", cur.name);
-        cur.f = fopen(path, "wb");
-        if (!cur.f) { printf("fopen failed %s\n", path); file_done(false); return; }
+        cur.f = fopen(PART_FILE, "wb");
+        if (!cur.f) { printf("fopen failed for %s\n", cur.name); transfer_ack(TR_ABORT, 0); file_done(false); return; }
     }
     if (cur.size == 0) {
         if (cur.is_dir) { parse_directory(cur.dir, 0); cur.active = false; free(cur.dir); cur.dir = NULL; download_next(); }
@@ -540,16 +551,18 @@ static void on_download_response(const uint8_t *p, size_t n)
     }
 }
 
-static void chunk_ack(uint8_t status)
-{
-    uint8_t b[24]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_RESPONSE);
-    gfdi_put16(&m, GFDI_FILE_TRANSFER_DATA); gfdi_put8(&m, ST_ACK); gfdi_put8(&m, status); gfdi_put32(&m, cur.off);
-    send_gfdi(b, gfdi_msg_finish(&m));
-}
+static void chunk_ack(uint8_t status) { transfer_ack(status, cur.off); }
 static void on_chunk(const uint8_t *p, size_t n)
 {
-    if (!cur.active || !cur.got_resp || n < 7) { printf("stray chunk\n"); return; }
+    if (n < 7) return;
     uint16_t crc = rd16(p + 1); uint32_t off = rd32(p + 3); const uint8_t *d = p + 7; size_t dl = n - 7;
+    if (!cur.active || !cur.got_resp) {
+        /* From a transfer that is over for us. The watch repeats it until it gets an answer, and refuses others until then. */
+        bool got_it = finished && off + dl == finished;
+        printf("CHUNK stray off=%lu, %s\n", (unsigned long)off, got_it ? "had it" : "abort");
+        transfer_ack(got_it ? TR_OK : TR_ABORT, off + (got_it ? dl : 0));
+        return;
+    }
     uint8_t status = 0; /* transfer status: OK */
     if (off < cur.off && off + dl <= cur.off) {      /* sent again because our answer was late or lost: say where we are */
         printf("CHUNK again off=%lu, have %lu\n", (unsigned long)off, (unsigned long)cur.off);
@@ -557,17 +570,18 @@ static void on_chunk(const uint8_t *p, size_t n)
         return;
     }
     uint16_t calc = gfdi_crc(cur.crc, d, dl);
-    if (off != cur.off) { printf("CHUNK offset mismatch got=%lu want=%lu\n", (unsigned long)off, (unsigned long)cur.off); status = 4; }
-    else if (calc != crc) { printf("CHUNK crc mismatch off=%lu got=%04x calc=%04x\n", (unsigned long)off, crc, calc); status = 3; }
-    else if (cur.off + dl > cur.size) { printf("CHUNK overflows file\n"); status = 2; }
+    if (off != cur.off) { printf("CHUNK offset mismatch got=%lu want=%lu\n", (unsigned long)off, (unsigned long)cur.off); status = TR_OFFSET; }
+    else if (calc != crc) { printf("CHUNK crc mismatch off=%lu got=%04x calc=%04x\n", (unsigned long)off, crc, calc); status = TR_CRC; }
+    else if (cur.off + dl > cur.size) { printf("CHUNK overflows file\n"); status = TR_ABORT; }
     if (status) { chunk_ack(status); file_done(false); return; }
     cur.crc = calc;
     if (cur.is_dir) memcpy(cur.dir + cur.off, d, dl);
-    else if (fwrite(d, 1, dl, cur.f) != dl) { printf("fwrite failed (storage full?)\n"); status = 2; }
+    else if (fwrite(d, 1, dl, cur.f) != dl) { printf("fwrite failed (storage full?)\n"); status = TR_ABORT; }
     cur.off += dl; cur.last_ms = now_ms();
     chunk_ack(status);
     if (status) { file_done(false); return; }
     if (cur.off >= cur.size) {
+        finished = cur.size;
         if (cur.is_dir) { parse_directory(cur.dir, cur.size); free(cur.dir); cur.dir = NULL; cur.active = false; download_next(); }
         else file_done(true);
     }
@@ -842,7 +856,7 @@ static void reset_link_state(void)
     if (pbtx.active) { free(pbtx.it.buf); pbtx.active = false; }
     while (pbq_n > 0) free(pbq[--pbq_n].buf);
     if (cur.f) { fclose(cur.f); cur.f = NULL; }
-    if (cur.active && !cur.is_dir && cur.name[0]) { char p[64]; snprintf(p, sizeof p, "/spiffs/%s", cur.name); unlink(p); }
+    if (cur.active && !cur.is_dir) unlink(PART_FILE);
     free(cur.dir); memset(&cur, 0, sizeof cur);
     sync_running = false; q_head = q_tail = 0;
     gfdi_decoder_reset(&decoder);
@@ -1012,7 +1026,7 @@ static void gfdi_task(void *arg)
             if (conn_h == BLE_HS_CONN_HANDLE_NONE && now_ms() - last_rescan_ms > 15000) rescan();
             if (pbtx.active && now_ms() - pbtx.last_ms > 10000) pbtx_done("timeout");
             if (auto_sync_at && init_done && !sync_running && now_ms() >= auto_sync_at) { auto_sync_at = 0; printf("AUTO_SYNC\n"); start_sync(); }
-            if (cur.active && now_ms() - cur.last_ms > 30000) { printf("SYNC_TIMEOUT %s\n", cur.name); file_done(false); }
+            if (cur.active && now_ms() - cur.last_ms > 30000) { printf("SYNC_TIMEOUT %s off=%lu\n", cur.name, (unsigned long)cur.off); if (cur.got_resp) transfer_ack(TR_ABORT, cur.off); file_done(false); }
             if (live.active && now_ms() > live.until) live_finish();
             if (!sync_running && !live.active) hook_tick();
             warn_tick();
