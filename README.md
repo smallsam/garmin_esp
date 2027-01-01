@@ -164,7 +164,8 @@ These need the watch's monitoring files, which are fetched unless **Settings →
 - `yes` and `no` are labels of up to 15 bytes; leave them out for a message without buttons. The same `id` replaces a message, and `DELETE /api/notify?id=1` takes it away.
 - The answer is posted to `reply` as `{"id": 1, "answer": "yes"}`, with `no` or `dismissed` as the other answers. It is tried again for about a minute.
 - Watches know one of two styles of buttons, and no capability flag says which. The first message is offered with named buttons. If the watch fetches it without asking for them, it is offered once more with accept and decline, and that is remembered until the link breaks. `/api/status` shows what the watch turned out to know, as `watch.buttons`: `unknown`, `named` or `accept`. `legacy 1` on the console (or `{"key": "legacy", "value": true}` to `/api/config`) uses accept and decline from the start.
-- To try it without a server: `notify Feed the chickens` on the console, which prints the answer.
+- To try it without a server, use the **Notifications** tab, which also documents the API, or `notify Feed the chickens` on the console. Both show the answer.
+- `GET /api/notify` tells whether the watch takes notifications, and the last answer: `{"connected": true, "ready": true, "buttons": "named", "answer": {"id": 1, "answer": "yes"}}`.
 
 ## Serial console
 

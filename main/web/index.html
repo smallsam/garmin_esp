@@ -4,13 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Garmin ESP Bridge</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48' fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M15 12l1.5-8h15l1.5 8M15 36l1.5 8h15l1.5-8' stroke='%230a6cff' stroke-width='3.5'/%3E%3Ccircle cx='24' cy='24' r='15' fill='%230a6cff'/%3E%3Cpath d='M15.5 21.5a12 12 0 0 1 17 0M19.3 25.6a6.7 6.7 0 0 1 9.4 0' stroke='%23fff' stroke-width='3'/%3E%3Ccircle cx='24' cy='30.5' r='2.2' fill='%23fff'/%3E%3C/svg%3E">
 <style>
 :root{--bg:#f4f5f7;--card:#fff;--ink:#16181d;--mute:#656d7a;--line:#e1e4ea;--acc:#0a6cff;--acc-ink:#fff;--ok:#12805c;--warn:#b25e00;--bad:#c42b2b;--chip:#eef1f6}
 @media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b21;--ink:#e8eaee;--mute:#99a1ae;--line:#2a2f38;--acc:#4c9aff;--acc-ink:#06101f;--ok:#3ecf9b;--warn:#f0a23b;--bad:#ff6b6b;--chip:#222730}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-header{padding:14px 16px 0;max-width:760px;margin:0 auto}
-h1{font-size:18px;margin:0 0 2px}
+header{display:flex;align-items:center;gap:12px;padding:14px 16px 0;max-width:760px;margin:0 auto}
+.logo{width:44px;height:44px;flex:none}
+h1{font-size:20px;line-height:1.2;letter-spacing:-.01em;margin:0 0 2px}h1 span{color:var(--acc)}
 .sub{color:var(--mute);font-size:13px}
 nav{display:flex;gap:2px;max-width:760px;margin:12px auto 0;padding:0 12px;overflow-x:auto;border-bottom:1px solid var(--line)}
 nav button{background:none;border:0;border-bottom:2px solid transparent;padding:10px 12px;color:var(--mute);font:inherit;cursor:pointer;white-space:nowrap}
@@ -64,17 +66,23 @@ details.watch table{margin:0 0 8px 18px;width:calc(100% - 18px)}
 select{width:100%;padding:9px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit}
 .hook .in{display:flex;gap:8px}.hook .in button{white-space:nowrap}
 .hook .ck{display:block;margin-top:10px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:8px 0;overflow-x:auto;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace}
+code{font:13px ui-monospace,Menlo,Consolas,monospace}
+.doc h3{font-size:15px;margin:18px 0 4px}.doc p{margin:6px 0}.doc td{vertical-align:top}.doc td:first-child{white-space:nowrap;padding-right:14px}
 </style>
 </head>
 <body>
 <header>
-  <h1>Garmin ESP Bridge</h1>
-  <div class="sub" id="hdr">connecting…</div>
+  <svg class="logo" aria-hidden="true" viewBox="0 0 48 48" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M15 12l1.5-8h15l1.5 8M15 36l1.5 8h15l1.5-8" stroke="var(--acc)" stroke-width="3.5"/><circle cx="24" cy="24" r="15" fill="var(--acc)"/><path d="M15.5 21.5a12 12 0 0 1 17 0M19.3 25.6a6.7 6.7 0 0 1 9.4 0" stroke="var(--acc-ink)" stroke-width="3"/><circle cx="24" cy="30.5" r="2.2" fill="var(--acc-ink)"/></svg>
+  <div><h1>Garmin <span>ESP Bridge</span></h1>
+  <div class="sub" id="hdr">connecting…</div></div>
 </header>
 <nav id="tabs">
   <button data-t="overview" class="on">Overview</button>
   <button data-t="files">Files</button>
   <button data-t="watch">Watch</button>
+  <button data-t="notifications">Notifications</button>
   <button data-t="webhooks">Webhooks</button>
   <button data-t="wifi">Wi-Fi</button>
   <button data-t="settings">Settings</button>
@@ -149,6 +157,43 @@ select{width:100%;padding:9px 10px;border-radius:8px;border:1px solid var(--line
     <h2>Nearby Garmin devices</h2>
     <div class="sub" style="margin-bottom:6px">Put the watch in pairing mode, tap it here, then enter the PIN it shows.</div>
     <div class="list" id="nearList"><div class="meta">Scanning…</div></div>
+  </div>
+</section>
+
+<section id="notifications">
+  <div class="card">
+    <h2>Send a test</h2>
+    <div class="row"><span class="k">Watch</span><span id="nReady"></span></div>
+    <div class="sub" id="nHelp" style="display:none">The watch has not asked for notifications. Turn on phone notifications in the watch's settings, then press Reconnect on the Overview tab.</div>
+    <label class="f" for="nTitle">Title</label><input type="text" id="nTitle" maxlength="63" value="Feed the chickens">
+    <label class="f" for="nBody">Message</label><input type="text" id="nBody" maxlength="199" value="Have you done this?">
+    <div class="two"><div><label class="f" for="nYes">First button</label><input type="text" id="nYes" maxlength="15" value="Done"></div>
+    <div><label class="f" for="nNo">Second button</label><input type="text" id="nNo" maxlength="15" value="Not yet"></div></div>
+    <div class="actions"><button class="btn" id="nSend">Send to watch</button><button class="btn sec" id="nRemove" disabled>Remove from watch</button></div>
+    <div class="msg" id="nMsg" role="status"></div>
+  </div>
+  <div class="card doc">
+    <h2>Send from your own system</h2>
+    <p>Post JSON to this device. Anything on your network can do it; there is no login.</p>
+    <pre id="nCurl"></pre>
+    <table>
+      <tr><td><code>title</code></td><td>Required. Up to 63 bytes.</td></tr>
+      <tr><td><code>body</code></td><td>The message. Up to 199 bytes.</td></tr>
+      <tr><td><code>id</code></td><td>A number you choose. Sending the same one again replaces the message.</td></tr>
+      <tr><td><code>yes</code>, <code>no</code></td><td>Button labels, up to 15 bytes each. Leave both out for a message without buttons.</td></tr>
+      <tr><td><code>reply</code></td><td>Address the answer is posted to. Up to 199 bytes.</td></tr>
+    </table>
+    <p class="sub">Accented letters and emoji take more than one byte.</p>
+    <h3>Response</h3>
+    <p><code>{"ok":true}</code> means it is on its way to the watch. <code>{"ok":false,"msg":"…"}</code> means it was not sent, for example because the watch is out of range, so you can try another way.</p>
+    <h3>Answer</h3>
+    <p>When a button is pressed, this is posted to <code>reply</code>, and tried again for about a minute if that fails:</p>
+    <pre>{"id": 1, "answer": "yes"}</pre>
+    <p>The answer is <code>yes</code>, <code>no</code> or <code>dismissed</code>. <code>GET /api/notify</code> also shows the last one.</p>
+    <h3>Take a message away</h3>
+    <pre id="nDel"></pre>
+    <h3>Buttons</h3>
+    <p>Some watches show your labels, others only accept and decline. The device works out which one yours does. To use accept and decline from the start, post <code>{"key":"legacy","value":true}</code> to <code>/api/config</code>.</p>
   </div>
 </section>
 
@@ -242,7 +287,7 @@ let S=null, tabChosen=false, autoTime=false;
 
 function show(t){document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===t));
  document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
- if(t==='files')loadFiles(); if(t==='overview')loadHealth(); if(t==='webhooks')loadHooks(true); if(t==='watch')loadNear(); if(t==='wifi')loadNets(false); if(t==='settings'){loadProxy(true);loadUpdate()} location.hash=t}
+ if(t==='files')loadFiles(); if(t==='overview')loadHealth(); if(t==='webhooks')loadHooks(true); if(t==='notifications')loadNotify(); if(t==='watch')loadNear(); if(t==='wifi')loadNets(false); if(t==='settings'){loadProxy(true);loadUpdate()} location.hash=t}
 $('tabs').onclick=e=>{if(e.target.dataset.t){tabChosen=true;show(e.target.dataset.t)}};
 document.addEventListener('click',e=>{if(e.target.dataset.go){e.preventDefault();tabChosen=true;show(e.target.dataset.go)}});
 
@@ -314,6 +359,32 @@ async function loadHealth(){
    return `<div class="wst"><b>${esc(title(w))}</b><div class="stats"><div><b>${s?s.value.toLocaleString():'—'}</b>steps ${day}<small>${s?'as of '+fmtT(s.at,w.tz).slice(0,16):'none recorded'}</small></div><div><b>${h?h.value:'—'}</b>bpm<small>${h?'measured '+fmtT(h.at,w.tz).slice(0,16):'none recorded'}</small></div></div><div class="sub">Last sync ${w.last_sync?fmtT(w.last_sync,w.tz).slice(0,16):'not known'}</div></div>`}).join('');
  }catch(e){}}
 setInterval(()=>{if($('overview').classList.contains('on'))loadHealth()},10000);
+
+let nId=0;
+const nBytes={nTitle:63,nBody:199,nYes:15,nNo:15};
+$('nCurl').textContent=`curl -X POST ${location.origin}/api/notify \\
+  -d '{"id": 1, "title": "Feed the chickens",
+       "body": "Have you done this?",
+       "yes": "Done", "no": "Not yet",
+       "reply": "https://example.net/answer"}'`;
+$('nDel').textContent=`curl -X DELETE '${location.origin}/api/notify?id=1'`;
+async function loadNotify(){
+ try{const n=await api('/api/notify');
+  $('nReady').innerHTML=n.ready?chip('ready','ok'):chip(n.connected?'not accepting notifications':'not connected','warn');
+  $('nHelp').style.display=n.connected&&!n.ready?'block':'none'; $('nSend').disabled=!n.ready;
+  if(nId&&n.answer&&n.answer.id===nId){const a=n.answer.answer;
+   setMsg('nMsg','Answer from the watch: '+(a==='yes'?$('nYes').value||a:a==='no'?$('nNo').value||a:a),'ok');nId=0;$('nRemove').disabled=true}
+ }catch(e){}}
+setInterval(()=>{if($('notifications').classList.contains('on'))loadNotify()},2000);
+$('nSend').onclick=async()=>{
+ const long=Object.keys(nBytes).find(k=>new TextEncoder().encode($(k).value).length>nBytes[k]);
+ if(long)return setMsg('nMsg',`${document.querySelector(`label[for=${long}]`).textContent} is longer than ${nBytes[long]} bytes.`,'bad');
+ if(!$('nTitle').value.trim())return setMsg('nMsg','Enter a title.','bad');
+ const id=900000+Math.floor(Math.random()*99999);
+ try{const r=await post('/api/notify',{id,title:$('nTitle').value,body:$('nBody').value,yes:$('nYes').value,no:$('nNo').value});
+  if(r.ok){nId=id;$('nRemove').disabled=false}
+  setMsg('nMsg',r.ok?'Sent. Look at the watch; the answer shows up here.':'Not sent: '+r.msg,r.ok?'':'bad')}catch(e){setMsg('nMsg','Could not reach the device.','bad')}};
+$('nRemove').onclick=async()=>{try{await api('/api/notify?id='+nId,{method:'DELETE'});nId=0;$('nRemove').disabled=true;setMsg('nMsg','Removed.')}catch(e){setMsg('nMsg','Could not reach the device.','bad')}};
 
 let hooks=[];
 const hookForm=(h,w)=>`<div class="hook" data-k="${h.kind}" data-s="${h.serial}">

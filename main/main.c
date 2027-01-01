@@ -787,8 +787,20 @@ static void stamp(notify_t *n)
     time_t t = (time_t)unix_now() + (int32_t)tz_offset; struct tm tm; gmtime_r(&t, &tm);
     strftime(n->when, sizeof n->when, "%Y%m%dT%H%M%S", &tm);
 }
+static struct { uint32_t id; char answer[12]; } last_answer;    /* for the web UI */
+static portMUX_TYPE answer_mux = portMUX_INITIALIZER_UNLOCKED;
+bool app_notify_answer(uint32_t *id, char answer[12])
+{
+    portENTER_CRITICAL(&answer_mux);
+    *id = last_answer.id; memcpy(answer, last_answer.answer, 12);
+    portEXIT_CRITICAL(&answer_mux);
+    return answer[0];
+}
 static void on_answer(const notify_t *n, const char *answer)
 {
+    portENTER_CRITICAL(&answer_mux);
+    last_answer.id = n->id; strlcpy(last_answer.answer, answer, sizeof last_answer.answer);
+    portEXIT_CRITICAL(&answer_mux);
     printf("NOTIFY id=%lu answer=%s\n", (unsigned long)n->id, answer);
     if (n->reply[0]) pbhttp_answer(n->reply, n->id, answer);
 }
