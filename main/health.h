@@ -11,7 +11,7 @@ typedef struct {
     uint16_t product;
     int16_t tz_min;         /* the watch's time zone, minutes east of UTC */
     uint32_t last_sync;     /* unix, 0 if not known */
-    uint32_t mon_seen;      /* directory time of the newest monitoring file taken in; nothing up to it is fetched again */
+    uint32_t mon_seen;      /* not used any more; kept for the layout in NVS */
     uint32_t steps_at;      /* unix; the steps are from local midnight until here. 0 = none known */
     int32_t day;            /* local day of steps_at, counted from 1970 */
     uint32_t walk, run;     /* steps on that day */
