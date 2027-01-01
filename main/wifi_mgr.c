@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include "wifi_mgr.h"
 #include "app.h"
+#include "pbhttp.h"
 #include "esp_wifi.h"
 #include "esp_netif.h"
 #include "esp_event.h"
@@ -27,6 +28,8 @@ static esp_timer_handle_t ap_off_timer, retry_timer;
 static bool ap_forced;
 static bool dns_running;
 static int ignore_disc;
+/* Of several access points with the same name, by default the first one found is taken, however far away it is. */
+#define STRONGEST { .sta = { .scan_method = WIFI_ALL_CHANNEL_SCAN, .sort_method = WIFI_CONNECT_AP_BY_SIGNAL } }
 
 /* ------------------------------------------------------------ NVS */
 static bool nv_load(char *ssid, size_t sl, char *pass, size_t pl)
@@ -132,7 +135,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                 pend_save = false; info.sta = WIFI_ST_FAILED; ap_start();
                 char s[33] = "", p[65] = "";
                 if (nv_load(s, sizeof s, p, sizeof p)) {              /* go back to the saved network */
-                    wifi_config_t c = { 0 }; strlcpy((char *)c.sta.ssid, s, 32); strlcpy((char *)c.sta.password, p, 64);
+                    wifi_config_t c = STRONGEST; strlcpy((char *)c.sta.ssid, s, 32); strlcpy((char *)c.sta.password, p, 64);
                     esp_wifi_set_config(WIFI_IF_STA, &c); esp_timer_start_once(retry_timer, 15 * 1000000LL);
                 }
             } else if (fail_count >= 3) {                             /* saved network unreachable: open the portal, keep retrying */
@@ -155,6 +158,8 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 }
 
 /* ------------------------------------------------------------ public API */
+#define ROAM_TICK_S   600               /* look again this often when the signal is weak */
+static void roam_cb(void *arg);
 void wifi_mgr_start(void)
 {
     lock = xSemaphoreCreateMutex();
@@ -173,11 +178,13 @@ void wifi_mgr_start(void)
 
     char s[33] = "", p[65] = "";
     info.saved = nv_load(s, sizeof s, p, sizeof p);
-    wifi_config_t sc = { 0 };
+    wifi_config_t sc = STRONGEST;
     if (info.saved) { strlcpy((char *)sc.sta.ssid, s, 32); strlcpy((char *)sc.sta.password, p, 64); strlcpy(info.ssid, s, sizeof info.ssid); }
     esp_wifi_set_mode(WIFI_MODE_STA);
     esp_wifi_set_config(WIFI_IF_STA, &sc);
     ESP_ERROR_CHECK(esp_wifi_start());
+    esp_timer_handle_t rt; esp_timer_create_args_t a3 = { .callback = roam_cb, .name = "roam" }; esp_timer_create(&a3, &rt);
+    esp_timer_start_periodic(rt, ROAM_TICK_S * 1000000LL);
     if (!info.saved) ap_start();            /* nothing saved: go straight to the provisioning portal */
     printf("WIFI_START saved=%d ssid=%s\n", info.saved, s);
 }
@@ -201,14 +208,48 @@ static void merge(wifi_net_t *list, int *n, const wifi_ap_record_t *r)
     strlcpy(list[*n].ssid, (const char *)r->ssid, sizeof list[*n].ssid); list[*n].rssi = r->rssi; list[*n].secure = r->authmode != WIFI_AUTH_OPEN; (*n)++;
 }
 
+/* ---- moving to a better access point: Wi-Fi itself stays with the one it has until that is gone */
+#define ROAM_CALM     6                 /* ... and only every so many times when it is good */
+#define ROAM_WEAK     -65
+#define ROAM_GAIN     8                 /* dB; a difference that does not come and go */
+static volatile bool roam;
+static void roam_cb(void *arg)
+{
+    static int calm; wifi_info_t i; wifi_mgr_info(&i);
+    if (i.sta != WIFI_ST_CONNECTED || i.ap_active || pend_save) return;
+    if (i.rssi > ROAM_WEAK && ++calm < ROAM_CALM) return;
+    calm = 0; roam = true; wifi_mgr_scan_start();
+}
+static void roam_to_best(int here, int best)
+{
+    wifi_ap_record_t r;
+    if (info.sta != WIFI_ST_CONNECTED || pend_save || esp_wifi_sta_get_ap_info(&r) != ESP_OK) return;
+    if (r.rssi > here) here = r.rssi;
+    printf("WIFI_ROAM here=%d best other=%d\n", here, best);
+    if (best < here + ROAM_GAIN || !pbhttp_net_lock(60000)) return;      /* not in the middle of an upload or update */
+    if (info.sta == WIFI_ST_CONNECTED && !pend_save) {
+        printf("WIFI_ROAM moving\n");
+        info.sta = WIFI_ST_CONNECTING; fail_count = 0;
+        if (esp_wifi_disconnect() == ESP_OK) ignore_disc++;
+        esp_wifi_connect();                                             /* takes the strongest */
+    }
+    pbhttp_net_unlock();
+}
+
 static void scan_task(void *arg)
 {
     static wifi_net_t tmp[NET_MAX]; int n = 0; bool ok = true;
+    int here = -127, best = -127; wifi_ap_record_t cur; bool linked = esp_wifi_sta_get_ap_info(&cur) == ESP_OK;
     for (int ch = 1; ch <= 13 && ok; ch++) {
         wifi_scan_config_t sc = { .channel = ch, .show_hidden = false, .scan_type = WIFI_SCAN_TYPE_ACTIVE, .scan_time.active.min = 40, .scan_time.active.max = 80 };
         if (esp_wifi_scan_start(&sc, true) != ESP_OK) { ok = false; break; }
         wifi_ap_record_t rec[12]; uint16_t cnt = 12;
-        if (esp_wifi_scan_get_ap_records(&cnt, rec) == ESP_OK) for (int i = 0; i < cnt; i++) merge(tmp, &n, &rec[i]);
+        if (esp_wifi_scan_get_ap_records(&cnt, rec) == ESP_OK) for (int i = 0; i < cnt; i++) {
+            merge(tmp, &n, &rec[i]);
+            if (!linked || strcmp((char *)rec[i].ssid, info.ssid)) continue;
+            int *to = memcmp(rec[i].bssid, cur.bssid, 6) ? &best : &here;
+            if (rec[i].rssi > *to) *to = rec[i].rssi;
+        }
         vTaskDelay(pdMS_TO_TICKS(150));            /* back on the AP channel: lets beacons and client traffic through */
     }
     if (ok || n) {
@@ -216,7 +257,9 @@ static void scan_task(void *arg)
         xSemaphoreTake(lock, portMAX_DELAY); memcpy(cache, tmp, n * sizeof tmp[0]); cache_n = n; cache_ms = esp_timer_get_time() / 1000; xSemaphoreGive(lock);
     }
     printf("WIFI_SCAN_DONE %d networks%s\n", n, ok ? "" : " (interrupted)");
+    bool r = roam; roam = false;
     scanning = false;
+    if (r && ok && linked) roam_to_best(here, best);
     vTaskDelete(NULL);
 }
 
@@ -252,7 +295,7 @@ void wifi_mgr_connect(const char *ssid, const char *pass)
 {
     strlcpy(pend_ssid, ssid, sizeof pend_ssid); strlcpy(pend_pass, pass, sizeof pend_pass);
     pend_save = true; fail_count = 0;
-    wifi_config_t c = { 0 };
+    wifi_config_t c = STRONGEST;
     strlcpy((char *)c.sta.ssid, ssid, 32); strlcpy((char *)c.sta.password, pass, 64);
     c.sta.threshold.authmode = pass[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
     strlcpy(info.ssid, ssid, sizeof info.ssid);
@@ -290,6 +333,7 @@ void wifi_mgr_serial(const char *args)
         static wifi_ap_record_t r[20]; int n = wifi_mgr_scan(r, 20);
         for (int i = 0; i < n; i++) printf("WIFI_AP %s rssi=%d auth=%d\n", r[i].ssid, r[i].rssi, r[i].authmode);
         printf("WIFI_SCAN_DONE %d\n", n);
+    } else if (!strcmp(args, "roam")) { roam = true; wifi_mgr_scan_start();
     } else if (!strcmp(args, "info")) {
         wifi_info_t i; wifi_mgr_info(&i);
         printf("WIFI_INFO sta=%d ssid=%s ip=%s ap=%d ap_ssid=%s clients=%d reason=%d\n", i.sta, i.ssid, i.ip, i.ap_active, i.ap_ssid, i.ap_clients, i.fail_reason);

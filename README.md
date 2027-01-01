@@ -12,7 +12,7 @@ Developed and tested against a **Garmin Forerunner 935**. The **Forerunner 55** 
 - **Automatic activity sync.** It syncs on connect, whenever the watch announces a new file, and every 10 minutes. Each download is CRC-checked per chunk. Files are stored in SPIFFS as `<type>_<timestamp>_<index>.fit` and deduplicated by name and size. If a second watch has a file of the same name, its serial number is added to the name so neither is overwritten.
 - **Optional archiving.** It can mark files as archived on the watch after a verified download. This is off by default.
 - **Web UI.** Lets you browse files by watch (model and serial number, read from each FIT file) and download them, trigger a sync, choose which watch to bond with, enter the PIN, configure Wi-Fi and change settings.
-- **Wi-Fi provisioning.** With no saved network the device opens a captive-portal hotspot (`GarminESP-XXXX`) so you can pick your network from a phone.
+- **Wi-Fi provisioning.** With no saved network the device opens a captive-portal hotspot (`GarminESP-XXXX`) so you can pick your network from a phone. With several access points of the same name it joins the strongest, looks again every hour (every 10 minutes while the signal is weak) and moves when another is clearly better.
 - **Steps and heart rate.** After each sync the watch is asked for today's step count and the current heart rate, which are shown per watch on the **Overview** tab. The history comes from its monitoring files.
 - **Webhooks.** New FIT files, and steps and heart rate, can be posted to endpoints of your choice: one for all watches, or a different one per watch. See [Webhooks](#webhooks).
 - **Notifications with buttons.** `POST /api/notify` shows a message on the watch, and the button that was pressed is posted back to an address of your choice. See [Notifications](#notifications).
@@ -155,7 +155,13 @@ The same over HTTP: `GET /api/watches`, `GET /api/webhooks`, and
 
 ### Steps and heart rate
 
-These need the watch's monitoring files, which are fetched unless **Settings → Steps and heart rate** is off. The watch writes a new one at every sync, so only the newest 100 are kept. **Settings → Sleep and other files** (`alltypes` on the console) is separate: it adds sleep and metrics files, which are stored until you delete them.
+These need the watch's monitoring files, which are fetched unless **Settings → Steps and heart rate** is off. **Settings → Sleep and other files** (`alltypes` on the console) is separate: it adds sleep and metrics files.
+
+### Storage and failed uploads
+
+- When the storage is 80% full, the oldest monitoring and sleep files are deleted until it is at 70%, but only those that the webhook for FIT files has received. Files it has not are sent first. Activities are never deleted. Without a webhook nothing is deleted, so the storage fills up in the end.
+- What was uploaded is remembered, and not fetched from the watch again after it is deleted here.
+- When uploads have failed for 3 hours, every paired watch gets a notification, once a day between 8:00 and 21:00, until they work again. Only one watch is connected at a time, so the device goes to the others for up to 5 minutes each. A watch that is out of reach is tried again after 6 hours.
 
 ## Notifications
 
@@ -186,7 +192,7 @@ Commands can be typed at the console (460800 baud), or sent over Wi-Fi (see [Deb
 | `ota check`, `ota install` | Look for a firmware release, install it |
 | `ota install TAG` | Install the release with that tag, also an older one or a prerelease |
 | `archive 0\|1`, `alltypes 0\|1`, `autodump 0\|1`, `autoupdate 0\|1`, `health 0\|1`, `netdebug 0\|1` | Settings (persisted in NVS) |
-| `wifi ap\|forget\|connect SSID PASS\|scan\|info` | Wi-Fi management (`wifi ap 1` forces the hotspot on) |
+| `wifi ap\|forget\|connect SSID PASS\|scan\|info\|roam` | Wi-Fi management (`wifi ap 1` forces the hotspot on) |
 | `notify TEXT`, `legacy 0\|1` | Show a test notification; accept/decline instead of named buttons |
 | `pbtest URL [post]` | Run a proxy request without a watch |
 | `time UNIX TZ_SECONDS` | Set the clock |
@@ -212,6 +218,7 @@ Off by default, because the web UI has no login: anyone on the network could rea
 | `main/notify.[ch]` | Notifications and their buttons (GFDI 5033-5036) |
 | `main/pbhttp.[ch]`, `main/garmin_json.[ch]` | Protobuf `HttpService` handling and Garmin JSON codec |
 | `main/wifi_mgr.[ch]` | Station/hotspot management, captive portal DNS, credential storage |
+| `main/sent.[ch]` | Which files a webhook has received |
 | `main/netlog.[ch]` | Keeps the end of the log for reading over Wi-Fi |
 | `main/ota.[ch]`, `main/version.[ch]` | Firmware updates from GitHub releases, semantic-version policy |
 | `main/webui.[ch]`, `main/web/index.html` | HTTP API and the single-page UI |

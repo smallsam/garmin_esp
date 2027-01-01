@@ -111,6 +111,7 @@ static esp_err_t h_status(httpd_req_t *r)
     cJSON_AddStringToObject(sy, "file", s.cur_file);
     cJSON_AddNumberToObject(sy, "off", s.cur_off); cJSON_AddNumberToObject(sy, "size", s.cur_size);
     cJSON_AddNumberToObject(sy, "last", s.last_sync_unix);
+    cJSON_AddNumberToObject(j, "uploads_failing_h", hook_failing());
     cJSON *cf = cJSON_AddObjectToObject(j, "cfg");
     cJSON_AddBoolToObject(cf, "legacy", s.cfg_legacy); cJSON_AddBoolToObject(cf, "health", s.cfg_health); cJSON_AddBoolToObject(cf, "netdebug", s.cfg_net_debug);
     cJSON_AddBoolToObject(cf, "archive", s.cfg_archive); cJSON_AddBoolToObject(cf, "alltypes", s.cfg_all_types); cJSON_AddBoolToObject(cf, "autodump", s.cfg_auto_dump); cJSON_AddBoolToObject(cf, "autoupdate", s.cfg_auto_update);
