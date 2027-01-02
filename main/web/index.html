@@ -241,7 +241,7 @@ code{font:13px ui-monospace,Menlo,Consolas,monospace}
 <section id="settings">
   <div class="card">
     <h2>Sync behaviour</h2>
-    <label class="toggle"><span>Archive on watch after download<small>Marks files archived so the watch stops offering them. Garmin Connect will not see them afterwards.</small></span><input type="checkbox" data-cfg="archive"></label>
+    <label class="toggle"><span>Archive files on the watch<small>Once your webhook has received them, or without one, once they are stored here. Otherwise a watch stops handing over all-day data after about a day. Garmin Connect will not see them afterwards, and this cannot be undone.</small></span><input type="checkbox" data-cfg="archive"></label>
     <label class="toggle"><span>Steps and heart rate<small>Read today's steps and the current heart rate after each sync, and download the monitoring files with their history.</small></span><input type="checkbox" data-cfg="health"></label>
     <label class="toggle"><span>Sleep and other files<small>Also download sleep and metrics files. They are only stored and sent to webhooks.</small></span><input type="checkbox" data-cfg="alltypes"></label>
     <label class="toggle"><span>Dump files over serial<small>Debug aid: print each new file as base64 on the serial console.</small></span><input type="checkbox" data-cfg="autodump"></label>
