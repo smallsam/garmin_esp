@@ -30,7 +30,7 @@ The screenshots show made-up data.
 
 - **Several watches.** Up to three are paired and stay connected at the same time while they are near. You read the PIN off the watch screen and enter it in the web UI or on the serial console. Pairings persist across reboots.
 - **Automatic activity sync.** Each watch is synced when it connects, whenever it announces a new file, and every 10 minutes, one watch at a time. Each download is CRC-checked per chunk. Files are stored in SPIFFS as `<type>_<timestamp>_<index>.fit` and deduplicated by name and size. If a second watch has a file of the same name, its serial number is added to the name so neither is overwritten.
-- **Optional archiving.** It can mark files as archived on the watch after a verified download. This is off by default.
+- **Optional archiving.** It can mark files as archived on the watch once they are safe. Without it, a watch stops recording all-day data after a while. See [Archiving](#archiving).
 - **Web UI.** Lets you browse files by watch (model and serial number, read from each FIT file) and download them, trigger a sync, add and forget watches, configure Wi-Fi and change settings.
 - **Wi-Fi provisioning.** With no saved network the device opens a captive-portal hotspot (`GarminESP-XXXX`) so you can pick your network from a phone. With several access points of the same name it joins the strongest, looks again every hour (every 10 minutes while the signal is weak) and moves when another is clearly better.
 - **Steps and heart rate.** After each sync the watch is asked for today's step count and the current heart rate, which are shown per watch on the **Overview** tab. The history comes from its monitoring files.
@@ -179,6 +179,14 @@ The same over HTTP: `GET /api/watches`, `GET /api/webhooks`, and
 ### Steps and heart rate
 
 These need the watch's monitoring files, which are fetched unless **Settings → Steps and heart rate** is off. **Settings → Sleep and other files** (`alltypes` on the console) is separate: it adds sleep and metrics files.
+
+### Archiving
+
+A Forerunner 935 and a Forerunner 55 both stopped writing monitoring files when they held 75 that were not archived, and sleep files at 20. With a sync every 10 minutes that takes about a day. Live steps, heart rate and activities go on.
+
+**Settings → Archive files on the watch** marks files as archived: with a webhook for FIT files, those it has received; without one, those that are stored on the device. This includes files from before it was switched on. It is off by default, as Garmin Connect does not see archived files afterwards and it cannot be undone. That it makes the watch record again is expected, but not yet confirmed.
+
+`archive once SERIAL` on the console does it a single time on one watch.
 
 ### Storage and failed uploads
 

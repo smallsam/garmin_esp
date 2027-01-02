@@ -60,7 +60,7 @@ static const uint8_t CAPS[15] = {0xff,0xff,0x3f,0xef,0xff,0xff,0xff,0xff,0xff,0x
 #define SVC_LIVE_STEPS 7
 #define LIVE_MS 20000                 /* how long to wait for them after a sync */
 #define FSZ_MAX 2048
-static bool cfg_archive = false;     /* mark files archived on the watch after a verified download */
+static bool cfg_archive = false;     /* mark files archived on the watch once the webhook has them */
 static bool cfg_auto_dump = true;    /* dump new files over serial as base64 */
 static bool cfg_legacy = false;      /* accept/decline on the watch, if it does not show named buttons */
 static bool cfg_auto_update = true;  /* install compatible firmware releases unattended */
@@ -142,6 +142,7 @@ typedef struct {
     uint16_t product;
     int64_t sync_at;                    /* ms; when it is synced next, 0 = not planned */
     bool sync_again;                    /* there was news during the sync */
+    bool archive_once;                  /* console: archive in the next sync, whatever the setting */
     uint32_t finished;                  /* size of the transfer that was completed last: its last chunk may come again */
     struct { bool active; int64_t until; int h_hr, h_steps; int64_t steps; uint8_t hr; } live;
     struct { bool active; uint16_t req; uint32_t total, got; uint8_t *buf; } pbrx;
@@ -332,6 +333,7 @@ static long stored_size(const entry_t *e)       /* -1: not here */
 static bool have_file(const entry_t *e) { return stored_size(e) == (long)e->size; }
 /* A file is downloaded under this name, and only takes its place, and that of a damaged one, when it is complete. */
 #define PART_FILE "/spiffs/PART"
+#define FILE_ARCHIVED 0x10              /* in the flags of a file */
 /* What is in the flash has to be what came from the watch: the CRC of the transfer says nothing about the writing. */
 static bool stored_well(const char *path, uint32_t size, uint16_t crc)
 {
@@ -343,6 +345,31 @@ static bool stored_well(const char *path, uint32_t size, uint16_t crc)
 }
 
 static void download_next(void);
+
+/* A watch keeps a fixed number of files that were never archived (75 of monitoring, 20 of sleep on two models), and then
+ * stops writing new ones. So they are archived, but only when they are safe: with a webhook, once it has received them;
+ * without one, once they are stored here. That is looked up at each sync, so it also covers files from earlier ones. */
+static uint16_t arch_[128];             /* index of the files to archive in this sync */
+static int arch_n, arch_i, arch_ok, arch_bad;
+static int64_t arch_ms;                 /* when the last one was sent, 0 = no answer expected */
+static bool archive_next(void)          /* false when there is none left */
+{
+    if (arch_i >= arch_n || arch_bad >= 3) {
+        if (arch_i) printf("ARCHIVED %d files, %d refused, watch=%lu\n", arch_ok, arch_bad, (unsigned long)L->serial);
+        arch_n = arch_i = 0; arch_ms = 0;
+        return false;
+    }
+    uint8_t b[16]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_SET_FILE_FLAG);
+    gfdi_put16(&m, arch_[arch_i++]); gfdi_put8(&m, FILE_ARCHIVED);
+    arch_ms = now_ms(); send_gfdi(b, gfdi_msg_finish(&m));
+    return true;
+}
+static void on_archived(bool ok)
+{
+    if (syncing != L || !arch_ms) return;
+    arch_ms = 0; if (ok) arch_ok++; else arch_bad++;
+    download_next();
+}
 
 /* A new file is stored: take in what it measures, and tell the webhooks. */
 static void on_new_file(const char *name, const entry_t *e)
@@ -504,11 +531,6 @@ static void file_done(bool ok)
             stat_ok++; printf("FILE_OK %s size=%lu crc=%04x\n", cur.name, (unsigned long)cur.size, cur.crc);
             if (cfg_auto_dump) dump_file(cur.name);
             on_new_file(cur.name, &cur.e);
-            if (cfg_archive) {
-                uint8_t b[16]; gfdi_msg_t m; gfdi_msg_begin(&m, b, sizeof b, GFDI_SET_FILE_FLAG);
-                gfdi_put16(&m, cur.e.idx); gfdi_put8(&m, 0x10);
-                send_gfdi(b, gfdi_msg_finish(&m));
-            }
         }
     }
     cur.active = false;
@@ -528,6 +550,8 @@ static void download_next(void)
         request_download(e.idx);
         return;
     }
+    if (archive_next()) return;
+    L->archive_once = false;
     sync_finish("done");
 }
 
@@ -536,7 +560,7 @@ static void start_sync(void)
     if (!L->init_done || syncing == L) { printf("sync: %s\n", L->init_done ? "already running" : "not initialised"); return; }
     if (sync_running) { L->sync_at = now_ms() + 2000; return; }         /* after the other watch */
     if (ble_gap_disc_active()) ble_gap_disc_cancel();                   /* leaves the radio to the transfer */
-    sync_running = true; syncing = L; L->sync_at = 0; q_head = q_tail = 0; stat_ok = stat_fail = stat_skip = 0;
+    sync_running = true; syncing = L; L->sync_at = 0; q_head = q_tail = 0; stat_ok = stat_fail = stat_skip = 0; arch_n = arch_i = arch_ok = arch_bad = 0; arch_ms = 0;
     memset(&cur, 0, sizeof cur);
     cur.active = true; cur.is_dir = true; cur.last_ms = now_ms(); strcpy(cur.name, "DIRECTORY");
     printf("SYNC_START watch=%lu\n", (unsigned long)L->serial);
@@ -553,6 +577,7 @@ static int by_age(const void *a, const void *b)
 static void parse_directory(const uint8_t *d, size_t n)
 {
     printf("DIRECTORY %u bytes, %u entries\n", (unsigned)n, (unsigned)(n / 16));
+    int asked = 0;
     for (size_t i = 0; i + 16 <= n; i += 16) {
         entry_t e = { .idx = rd16(d + i), .dtype = d[i + 2], .sub = d[i + 3], .size = rd32(d + i + 8), .ts = rd32(d + i + 12) };
         uint16_t number = rd16(d + i + 4); uint8_t sflags = d[i + 6], fflags = d[i + 7];
@@ -563,6 +588,12 @@ static void parse_directory(const uint8_t *d, size_t n)
         printf("DIRENT idx=%u type=%u/%u num=%u sflags=0x%02x fflags=0x%02x size=%lu ts=%lu%s\n", e.idx, e.dtype, e.sub, number, sflags, fflags,
                (unsigned long)e.size, (unsigned long)e.ts, w ? " *" : "");
         netlog_mute(false);
+        /* number 65535 is one file that is written over and over, not one of a series */
+        if (have && (cfg_archive || L->archive_once) && !(fflags & FILE_ARCHIVED) && number != 0xffff && arch_n < 128) {
+            char name[40]; hook_t h; entry_name(&e, name, sizeof name);
+            if (!hook_active(HOOK_FILES, L->serial, &h) || sent_has(L->serial, name, e.size)) arch_[arch_n++] = e.idx;
+            else if (asked < 20 && have_file(&e) && !hook_waiting(name)) { hook_file(L->serial, name); asked++; }     /* not on record: once more, to be sure */
+        }
         if (have) { stat_skip++; w = false; }
         if (w && q_tail - q_head < 128) queue_[q_tail++ % 128] = e;
         else if (w) L->sync_again = true;       /* the rest in another run */
@@ -667,7 +698,7 @@ static void on_response(const uint8_t *p, size_t n)
         break;
     case GFDI_PROTOBUF_RESPONSE: pbtx_on_status(q, qn); break;
     case GFDI_NOTIFICATION_DATA: notify_on_data_status(q, qn); break;
-    case GFDI_SET_FILE_FLAG: printf("SET_FILE_FLAG resp status=%d applied=%d\n", q[0], qn > 1 ? q[1] : -1); break;
+    case GFDI_SET_FILE_FLAG: if (q[0] != ST_ACK || (qn > 1 && q[1])) printf("SET_FILE_FLAG refused status=%d code=%d\n", q[0], qn > 1 ? q[1] : -1); on_archived(q[0] == ST_ACK && (qn < 2 || !q[1])); break;
     default: printf("RESPONSE to %u status=%d\n", orig, q[0]); break;
     }
 }
@@ -903,10 +934,10 @@ static void reset_link(void)
         printf("SYNC_END gone ok=%d fail=%d skip=%d watch=%lu\n", stat_ok, stat_fail, stat_skip, (unsigned long)L->serial);
         if (cur.f) fclose(cur.f);
         if (cur.active && !cur.is_dir) unlink(PART_FILE);
-        free(cur.dir); memset(&cur, 0, sizeof cur);
+        free(cur.dir); memset(&cur, 0, sizeof cur); arch_n = arch_i = 0; arch_ms = 0;
         q_head = q_tail = 0; sync_running = false; syncing = NULL;
     }
-    L->serial = 0; L->product = 0;
+    L->serial = 0; L->product = 0; L->archive_once = false;
     free(L->dec_buf); L->dec_buf = NULL;
     L->used = false;                            /* last: a new connection can have it now */
 }
@@ -947,6 +978,11 @@ static void handle_cmd(char *line)
     else if (!strncmp(line, "dump ", 5)) dump_file(line + 5);
     else if (!strncmp(line, "get ", 4)) get_chunk(line + 4);
     else if (!strncmp(line, "rm ", 3)) remove_files(line + 3);
+    else if (!strncmp(line, "archive once ", 13)) {         /* on one watch, to try it */
+        uint32_t one = strtoul(line + 13, NULL, 10); bool found = false;
+        EACH_LINK if (one && L->serial == one && L->init_done) { found = L->archive_once = true; L->sync_at = now_ms(); }
+        printf("archive once: %s\n", found ? "with the next sync" : "this watch is not connected");
+    }
     else if (!strncmp(line, "archive ", 8)) { cfg_archive = atoi(line + 8); cfg_save("archive", cfg_archive); printf("archive=%d\n", cfg_archive); }
     else if (!strncmp(line, "alltypes ", 9)) { cfg_all_types = atoi(line + 9); cfg_save("alltypes", cfg_all_types); printf("alltypes=%d\n", cfg_all_types); }
     else if (!strncmp(line, "autodump ", 9)) { cfg_auto_dump = atoi(line + 9); cfg_save("autodump", cfg_auto_dump); printf("autodump=%d\n", cfg_auto_dump); }
@@ -1047,6 +1083,7 @@ static void tick(void)
         if (cur.got_resp) transfer_ack(TR_ABORT, cur.off);
         file_done(false);
     }
+    if (syncing && arch_ms && now_ms() - arch_ms > 10000) { select_link(syncing); on_archived(false); }
     EACH_LINK {
         if (L->ring_until && now_ms() >= L->ring_until) send_ring(false);
         if (L->pbtx.active && now_ms() - L->pbtx.last_ms > 10000) pbtx_done("timeout");
