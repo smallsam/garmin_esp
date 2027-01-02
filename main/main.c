@@ -346,8 +346,8 @@ static bool stored_well(const char *path, uint32_t size, uint16_t crc)
 
 static void download_next(void);
 
-/* A watch keeps a fixed number of files that were never archived (75 of monitoring, 20 of sleep on two models), and then
- * stops writing new ones. So they are archived, but only when they are safe: with a webhook, once it has received them;
+/* A watch lists a fixed number of files that were not archived (75 of monitoring, 20 of sleep on two models). What it records
+ * after that it keeps to itself, and lists the next ones when there is room. So they are archived, but only when they are safe: with a webhook, once it has received them;
  * without one, once they are stored here. That is looked up at each sync, so it also covers files from earlier ones. */
 static uint16_t arch_[128];             /* index of the files to archive in this sync */
 static int arch_n, arch_i, arch_ok, arch_bad;
@@ -356,6 +356,8 @@ static bool archive_next(void)          /* false when there is none left */
 {
     if (arch_i >= arch_n || arch_bad >= 3) {
         if (arch_i) printf("ARCHIVED %d files, %d refused, watch=%lu\n", arch_ok, arch_bad, (unsigned long)L->serial);
+        /* There can be more behind them. Not after a few: each sync makes the watch close a file, which would bring on the next sync for ever. */
+        if (arch_ok >= 10) L->sync_again = true;
         arch_n = arch_i = 0; arch_ms = 0;
         return false;
     }
