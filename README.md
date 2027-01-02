@@ -44,7 +44,7 @@ The screenshots show made-up data.
 | Watch | Connection and file sync | Notifications |
 | --- | --- | --- |
 | Forerunner 935 | Tested on a real watch | Tested on a real watch |
-| Forerunner 55 | Tested on a real watch | Not tested on a real watch |
+| Forerunner 55 | Tested on a real watch | Tested on a real watch |
 
 Gadgetbridge drives both with the same pairing, Multi-Link/GFDI, file sync and notification messages, and no model-specific handling. So does this firmware.
 
@@ -58,9 +58,10 @@ Verified on a real Forerunner 935, and where marked on a Forerunner 55 (FR55) as
 - FIT download with CRC checking, SPIFFS storage and deduplication (also FR55), and the archive flag.
 - Today's steps and the current heart rate, read live after a sync (also FR55).
 - Webhooks over HTTPS, more than a hundred deliveries in a row, and making room by deleting what was delivered.
+- Two watches connected at the same time for most of a day, both syncing, and a notification to each with the right answer from each.
 - Auto-sync and the reconnect loop. A real activity was synced automatically and decoded with [fitparse](https://github.com/dtcooper/python-fitparse).
 - The Wi-Fi captive portal and provisioning flow, and the web UI.
-- Notifications with named buttons, with and without an alert, and the answer coming back.
+- Notifications with named buttons, with and without an alert, and the answer coming back (also FR55).
 - Firmware updates: an unattended update from v0.6.0 to v0.6.1 over Wi-Fi, during a Bluetooth sync.
 - The web-request proxy against real HTTPS and LAN HTTP endpoints, using the built-in `pbtest` self-test (not yet with a real watch app).
 
@@ -69,8 +70,8 @@ Not yet done or not yet proven:
 - Posting the answer to a notification to its `reply` address, and the accept/decline style of buttons, with a real watch.
 - A real Connect IQ app (for example HassControl) making a request through the proxy. OAuth-style login requests are **not** supported, so use a long-lived access token in the app's settings.
 - Returning to the previous version after a bad update, on real hardware. It has been run in QEMU.
-- Several watches connected at the same time. Two were paired with one device and synced one after the other.
-- A long run. The author's device has so far been watched for hours, not months.
+- Three watches at the same time; two have been tried.
+- A long run. The author's device has so far run for a day at a time, not for months.
 - A login for the web UI.
 
 ## Hardware

@@ -1518,6 +1518,7 @@ void app_main(void)
     ota_start();
     webui_start();
     guard_start();
-    xTaskCreate(gfdi_task, "gfdi", 8192, NULL, 5, NULL);
-    xTaskCreate(cmd_task, "cmd", 4096, NULL, 5, NULL);
+    /* stack sizes: after a day with two watches, "mem" showed at most 3000 and 750 bytes in use */
+    xTaskCreate(gfdi_task, "gfdi", 6144, NULL, 5, NULL);
+    xTaskCreate(cmd_task, "cmd", 3072, NULL, 5, NULL);
 }

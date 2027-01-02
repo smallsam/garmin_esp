@@ -554,7 +554,7 @@ static esp_err_t h_oauth_post(httpd_req_t *r)
 void webui_start(void)
 {
     httpd_config_t c = HTTPD_DEFAULT_CONFIG();
-    c.max_uri_handlers = 36; c.stack_size = 9216; c.lru_purge_enable = true; c.max_open_sockets = 4;      /* each can hold 6 KB of what is being sent */
+    c.max_uri_handlers = 36; c.stack_size = 7168; c.lru_purge_enable = true; c.max_open_sockets = 4;      /* each can hold 6 KB of what is being sent */
     c.uri_match_fn = httpd_uri_match_wildcard;
     httpd_handle_t srv;
     if (httpd_start(&srv, &c) != ESP_OK) { printf("WEB_FAIL\n"); return; }

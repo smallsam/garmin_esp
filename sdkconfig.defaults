@@ -39,3 +39,5 @@ CONFIG_BTDM_CTRL_BLE_MAX_CONN=3
 CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=12
 # The memory for code that must not wait for flash was full to the last byte
 CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y
+# Had 500 bytes left after a day
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3072
