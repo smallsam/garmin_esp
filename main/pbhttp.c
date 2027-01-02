@@ -400,7 +400,7 @@ void pbhttp_load(void)
 }
 /* A handshake that runs out of memory fails in odd ways, such as a certificate that does not verify, and starves Wi-Fi and
  * Bluetooth meanwhile. So it does not begin without: */
-#define TLS_FREE  (42 * 1024)
+#define TLS_FREE  (48 * 1024)
 #define TLS_BLOCK (17 * 1024)           /* the largest record there can be, in one piece */
 bool pbhttp_net_lock(uint32_t timeout_ms)
 {
